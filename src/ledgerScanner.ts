@@ -2,12 +2,14 @@ import * as scheduler from 'node-schedule';
 import * as fetch from 'node-fetch';
 import { IssuerAccounts } from './issuerAccounts';
 import { LedgerData } from './ledgerData';
-import { Client, LedgerDataRequest, LedgerRequest} from '@transia/xrpl';
+import { Client, LedgerDataRequest, LedgerRequest} from 'xahau';
 import { UriTokenIssuerAccounts } from './uriTokenIssuerAccounts';
 import { HookData } from './hookData'
 import { SupplyInfo } from './supplyInfo';
 import { SCHEDULE_MINUTE } from './util/config';
 import { XrplClient } from 'xrpl-client';
+import { unlinkSync, writeFileSync } from 'fs';
+import { DATA_PATH } from './util/config';
 
 require("log-timestamp");
 
@@ -16,6 +18,7 @@ export class LedgerScanner {
     private static _instance: LedgerScanner;
 
     private isRunning:boolean = false;
+    private failedToScheduleCount: number = 0;
 
     //private xrplClient:XrplClient;
 
@@ -50,8 +53,7 @@ export class LedgerScanner {
         await this.issuerAccount.init();
         await this.supplyInfo.init();
 
-        //run on startup
-        //await this.readLedgerData(null, null, null, 0);
+        await this.readLedgerData(null, null, null, 0);
 
         //check if we can start right now
         let currentDate = new Date();
@@ -75,6 +77,8 @@ export class LedgerScanner {
       if(!this.isRunning) {
         
         this.isRunning = true;
+        this.failedToScheduleCount = 0;
+
         try {
           let success:boolean = await this.readLedgerData(null, null, null, 0);
           if(success) {
@@ -87,11 +91,26 @@ export class LedgerScanner {
             console.log("loading ledger data not successfull.")
           }
 
+          //start garbage collection!
+          if (global.gc) {
+            global.gc();
+          } else {
+              console.log('Garbage collection unavailable.  Pass --expose-gc when launching node to enable forced garbage collection.');
+          }
+
           this.isRunning = false;
         } catch(err) {
           console.log(err);
           console.log("not cought error when running the scan. stopping.")
           this.isRunning = false;
+        }
+      } else {
+        this.failedToScheduleCount++
+        console.log("LEDGER SCAN ALREADY RUNNING!");
+
+        if(this.failedToScheduleCount > 1) { //allow 2h of stuckness
+          console.log("seems like the ledger scan is stuck. resetting and starting again.");
+          process.exit(0);
         }
       }
     }
@@ -287,7 +306,7 @@ export class LedgerScanner {
             if(newledgerIndex != null && newMarker != null) {
               return this.readLedgerData(newledgerIndex, newMarker, marker, retryCounter);
             } else {
-              console.log("ALL DONE");
+              console.log("ALL DONE!");
               console.log("issuer size: " + this.issuerAccount.getIssuer().size);
               console.log("nft size: " + this.uriTOkenIssuerAccounts.getUriTokenMap().size);
             }
@@ -301,19 +320,36 @@ export class LedgerScanner {
             command: "ledger",
             ledger_index: ledgerIndex
           }
+
+          console.log("LEDGER COMMAND:")
+          console.log(JSON.stringify(ledgerCommand));
                 
           let ledgerInfo = await this.xrpljsClient.send(ledgerCommand);
+
+          console.log("LEDGER INFO:");
+          console.log(JSON.stringify(ledgerInfo));
       
           this.setLedgerIndex(ledgerIndex);
           this.setLedgerHash(ledgerInfo.ledger_hash);
           this.setLedgerCloseTime(ledgerInfo.ledger.close_time_human);
           this.setLedgerCloseTimeMs(ledgerInfo.ledger.close_time);
 
-          
+          writeFileSync(DATA_PATH+"processing", "true");
+
           //always save resolved user names to file system to make restart of server much faster
           //await this.issuerAccount.saveBithompNamesToFS();
 
+          this.ledgerData.setCurrentLedgerIndex(ledgerIndex);
+          this.ledgerData.setCurrentLedgerHash(ledgerInfo.ledger_hash);
+          this.ledgerData.setCurrentLedgerCloseTime(ledgerInfo.ledger.close_time_human);
+          this.ledgerData.setCurrentLedgerCloseTimeMs(ledgerInfo.ledger.close_time);
+
           await this.ledgerData.saveLedgerDataToFS();
+
+          this.supplyInfo.setCurrentLedgerIndex(ledgerIndex);
+          this.supplyInfo.setCurrentLedgerCloseTime(ledgerInfo.ledger.close_time_human);
+
+          await this.supplyInfo.calculateSupplyAndSave();
 
           this.uriTOkenIssuerAccounts.setCurrentLedgerIndex(ledgerIndex);
           this.uriTOkenIssuerAccounts.setCurrentLedgerHash(ledgerInfo.ledger_hash);
@@ -322,21 +358,20 @@ export class LedgerScanner {
 
           await this.uriTOkenIssuerAccounts.saveUriTokenDataToFS();
 
+          this.issuerAccount.setCurrentLedgerIndex(ledgerIndex);
+          this.issuerAccount.setCurrentLedgerHash(ledgerInfo.ledger_hash);
+          this.issuerAccount.setCurrentLedgerCloseTime(ledgerInfo.ledger.close_time_human);
+          this.issuerAccount.setCurrentLedgerCloseTimeMs(ledgerInfo.ledger.close_time);
+          
+          await this.issuerAccount.saveKycDataToFS();
+          await this.issuerAccount.saveIssuerDataToFS();
+
           this.hookData.setCurrentLedgerIndex(ledgerIndex);
           this.hookData.setCurrentLedgerHash(ledgerInfo.ledger_hash);
           this.hookData.setCurrentLedgerCloseTime(ledgerInfo.ledger.close_time_human);
           this.hookData.setCurrentLedgerCloseTimeMs(ledgerInfo.ledger.close_time);
 
           await this.hookData.saveHookDataToFS();
-
-          this.supplyInfo.setCurrentLedgerIndex(ledgerIndex);
-          this.supplyInfo.setCurrentLedgerCloseTime(ledgerInfo.ledger.close_time_human);
-
-          await this.supplyInfo.calculateSupplyAndSave();
-
-          
-          await this.issuerAccount.saveKycDataToFS();
-          await this.issuerAccount.saveIssuerDataToFS();
 
           /**
           //trigger online delete
@@ -347,6 +382,9 @@ export class LedgerScanner {
 
           console.log(JSON.stringify(canDeleteResponse));
           **/
+
+          //remove processing file to signal that files can be read again.
+          await unlinkSync(DATA_PATH+"processing");
          
           return true;
       

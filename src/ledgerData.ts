@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import { DATA_PATH } from './util/config';
-import { AdaptedLedgerObject } from './util/types';
+import { AdaptedLedgerObject, FrozenTrustline, IOU } from './util/types';
+import { AccountRoot, RippleState } from 'xahau/dist/npm/models/ledger';
 
 require("log-timestamp");
 
@@ -10,9 +11,21 @@ export class LedgerData {
 
     private ledgerData: any = {};
     private escrows:any[] = [];
+    private offers:any[] = [];
+
+    private transferRate:Map<string,number> = new Map();
+    private frozenAccounts:string[] = [];
+    private frozenTrustlines:FrozenTrustline[] = [];
+
     private uniqueAccountProperties:string[] = ["Account","Destination","Owner","Authorize","NFTokenMinter","RegularKey"];
     private uniqueAccounts:Map<string,Map<string,number>> = new Map();
     private scannedObjects:number = 0;
+    private objectsScanned:any = {};
+
+    private current_ledger_index: number;
+    private current_ledger_date: string;
+    private current_ledger_time_ms: number;
+    private current_ledger_hash: string;
 
     FLAG_65536:number = 65536;
     FLAG_131072:number = 131072;
@@ -23,8 +36,19 @@ export class LedgerData {
     FLAG_4194304:number = 4194304;
     FLAG_8388608:number = 8388608;
     FLAG_16777216:number = 16777216;
+    FLAG_4096:number = 4096;                 // lsfAllowTrustLineClawback (Xahau)
+    FLAG_33554432:number = 33554432;         // lsfTshCollect (Xahau AccountRoot)
+    FLAG_67108864:number = 67108864;         // lsfDisallowIncomingNFTokenOffer
+    FLAG_134217728:number = 134217728;       // lsfDisallowIncomingCheck
+    FLAG_268435456:number = 268435456;       // lsfDisallowIncomingPayChan
+    FLAG_536870912:number = 536870912;       // lsfDisallowIncomingTrustline
+    FLAG_1073741824:number = 1073741824;     // lsfURITokenIssuer (Xahau)
+    FLAG_2147483648:number = 2147483648;     // lsfDisallowIncomingRemit (Xahau)
 
     FLAG_SELL_NFT:number = 0x00000001;
+
+    FLAG_LOW_DEEP_FREEZE = 0x02000000;
+    FLAG_HIGH_DEEP_FREEZE = 0x04000000;
 
     private constructor() { }
 
@@ -61,12 +85,20 @@ export class LedgerData {
 
             this.scannedObjects++;
 
-            if(this.scannedObjects%1000000 == 0) {
+            if(this.objectsScanned[ledgerObject.parsed.LedgerEntryType]) {
+              this.objectsScanned[ledgerObject.parsed.LedgerEntryType] += 1;
+            } else {
+              this.objectsScanned[ledgerObject.parsed.LedgerEntryType] = 1;
+            }
+
+            if(this.scannedObjects%1_000_000 == 0) {
               console.log("Scanned objects: " + this.scannedObjects);
+              console.log(JSON.stringify(this.objectsScanned));
             }
         }
 
-        //console.log(JSON.stringify(this.getLedgerData(load1)));
+        //console.log("Total scanned objects: " + this.scannedObjects);
+        //console.log(JSON.stringify(this.getLedgerData()));
     }
 
     addAdditionalData(ledgerObject: any) {
@@ -101,6 +133,23 @@ export class LedgerData {
 
       if("escrow" === ledgerObject.LedgerEntryType.toLowerCase()) {
         this.escrows.push(ledgerObject)
+      }
+
+      if("offer" === ledgerObject.LedgerEntryType.toLowerCase()) {
+        this.offers.push(ledgerObject)
+      }
+
+      if("ripplestate" === ledgerObject.LedgerEntryType.toLowerCase()) {
+        let trustline:RippleState = ledgerObject as RippleState;
+        this.collectFrozenTrustline(trustline);
+      }
+
+      if("accountroot" === ledgerObject.LedgerEntryType.toLowerCase()) {
+        let accRoot:AccountRoot = ledgerObject as AccountRoot;
+
+        if(accRoot.TransferRate && accRoot.TransferRate > 0) {
+          this.transferRate.set(accRoot.Account, accRoot.TransferRate);
+        }
       }
     }
 
@@ -233,8 +282,10 @@ export class LedgerData {
             if(this.isDisallowXRPEnabled(ledgerObject[property]))
               this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowXRP", 1);
 
-            if(this.isGlobalFreezeEnabled(ledgerObject[property]))
+            if(this.isGlobalFreezeEnabled(ledgerObject[property])) {
               this.increaseCountForProperty(ledgerObject, "flags", "lsfGlobalFreeze", 1);
+              this.frozenAccounts.push(ledgerObject.Account);
+            }
 
             if(this.isNoFreezeEnabled(ledgerObject[property]))
               this.increaseCountForProperty(ledgerObject, "flags", "lsfNoFreeze", 1);
@@ -247,6 +298,30 @@ export class LedgerData {
 
             if(this.isRequireDestinationTagEnabled(ledgerObject[property]))
               this.increaseCountForProperty(ledgerObject, "flags", "lsfRequireDestTag", 1);
+
+            if(this.isAllowTrustLineClawbackEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfAllowTrustLineClawback", 1);
+
+            if(this.isTshCollectEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfTshCollect", 1);
+
+            if(this.isDisallowIncomingCheckEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingCheck", 1);
+
+            if(this.isDisallowIncomingNFTokenOfferEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingNFTokenOffer", 1);
+
+            if(this.isDisallowIncomingPayChanEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingPayChan", 1);
+
+            if(this.isDisallowIncomingTrustlineEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingTrustline", 1);
+
+            if(this.isURITokenIssuerEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfURITokenIssuer", 1);
+
+            if(this.isDisallowIncomingRemitEnabled(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingRemit", 1);
           }
 
           if("offer" === ledgerObject.LedgerEntryType.toLowerCase()) {
@@ -291,6 +366,12 @@ export class LedgerData {
 
             if(this.isRippleStateFlagHighFreeze(ledgerObject[property]))
               this.increaseCountForProperty(ledgerObject, "flags", "lsfHighFreeze", 1);
+
+            if(this.isRippleStateFlagLowDeepFreeze(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfLowDeepFreeze", 1);
+
+            if(this.isRippleStateFlagHighDeepFreeze(ledgerObject[property]))
+              this.increaseCountForProperty(ledgerObject, "flags", "lsfHighDeepFreeze", 1);
           }
         }
       }
@@ -316,6 +397,10 @@ export class LedgerData {
       return this.escrows;
     }
 
+    public getOffers() {
+      return this.offers;
+    }
+
     public getLedgerDataV1(): any[] {
       let dataToUse = JSON.parse(JSON.stringify(this.ledgerData))
       let totalBytes:number = 0;
@@ -337,18 +422,30 @@ export class LedgerData {
     public clearLedgerData() {
       this.ledgerData = {};
       this.escrows = [];
+      this.offers = [];
+      this.transferRate = new Map();
+      this.frozenAccounts = [];
+      this.frozenTrustlines = [];
       this.uniqueAccounts = new Map();
       this.scannedObjects = 0;
+      this.objectsScanned = {};
     }
 
     public async saveLedgerDataToFS(): Promise<void> {
       try {
-        let ledgerDataToSave:string = JSON.stringify(this.ledgerData);
-        if(ledgerDataToSave && ledgerDataToSave.length > 0) {
+        if(this.ledgerData) {
 
-            fs.writeFileSync(DATA_PATH+"ledgerData.js", ledgerDataToSave);
+          let ledger_data:any = {
+            ledger_index: this.getCurrentLedgerIndex(),
+            ledger_hash: this.getCurrentLedgerHash(),
+            ledger_close: this.getCurrentLedgerCloseTime(),
+            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+            ledger_data: this.ledgerData
+          };
 
-            //console.log("saved ledger data to file system");
+          fs.writeFileSync(DATA_PATH+"ledgerData.js", JSON.stringify(ledger_data));
+
+          console.log("saved ledger data to file system");
         } else {
           console.log("ledger data is empty! Nothing saved");
         }
@@ -362,92 +459,330 @@ export class LedgerData {
 
             fs.writeFileSync(DATA_PATH+"escrows.js", escrowsToSave);
 
-            //console.log("saved ledger data to file system");
+            console.log("saved escrows to file system");
         } else {
           console.log("escrows empty! Nothing saved");
         }
       } catch(err) {
         console.log(err);
       }
+
+      try {
+        if(this.offers && this.offers.length > 0) {
+
+          let offer_data:any = {
+            ledger_index: this.getCurrentLedgerIndex(),
+            ledger_hash: this.getCurrentLedgerHash(),
+            ledger_close: this.getCurrentLedgerCloseTime(),
+            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+            offers: this.offers
+          };
+
+            fs.writeFileSync(DATA_PATH+"offers.js", JSON.stringify(offer_data));
+
+            console.log(this.offers.length + " offers saved to file system");
+        } else {
+          console.log("offers empty! Nothing saved");
+        }
+      } catch(err) {
+        console.log(err);
+      }
+
+      try {
+        if(this.transferRate && this.transferRate.size > 0) {
+
+          let rateArray:{account:string, rate:number}[] = [];
+
+          for(let [account, rate] of this.transferRate) {
+            rateArray.push({account: account, rate: rate});
+          }
+
+          let transfer_rate:any = {
+            ledger_index: this.getCurrentLedgerIndex(),
+            ledger_hash: this.getCurrentLedgerHash(),
+            ledger_close: this.getCurrentLedgerCloseTime(),
+            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+            transfer_rate: rateArray
+          };
+
+          fs.rmSync(DATA_PATH+"transfer_rate.js", { force: true });
+
+          fs.writeFileSync(DATA_PATH+"transfer_rate.js", JSON.stringify(transfer_rate));
+
+          console.log(rateArray.length + " transfer rates saved to file system");
+        } else {
+          console.log("transfer rates empty! Nothing saved");
+        }
+      } catch(err) {
+        console.log(err);
+      }
+
+      try {
+        let frozenAccountsData:any = {
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+          frozen_accounts: this.frozenAccounts
+        };
+
+        fs.rmSync(DATA_PATH+"frozen_accounts.js", { force: true });
+        fs.writeFileSync(DATA_PATH+"frozen_accounts.js", JSON.stringify(frozenAccountsData));
+
+        console.log(this.frozenAccounts.length + " globally frozen accounts saved to file system");
+      } catch(err) {
+        console.log(err);
+      }
+
+      try {
+        let frozenTrustlinesData:any = {
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+          frozen_trustlines: this.frozenTrustlines
+        };
+
+        fs.rmSync(DATA_PATH+"frozen_trustlines.js", { force: true });
+        fs.writeFileSync(DATA_PATH+"frozen_trustlines.js", JSON.stringify(frozenTrustlinesData));
+
+        console.log(this.frozenTrustlines.length + " frozen trustlines saved to file system");
+      } catch(err) {
+        console.log(err);
+      }
     }
 
+  isAllowTrustLineClawbackEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_4096);
+  }
+
+  isTshCollectEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_33554432);
+  }
+
+  isDisallowIncomingCheckEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_134217728);
+  }
+
+  isDisallowIncomingNFTokenOfferEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_67108864);
+  }
+
+  isDisallowIncomingPayChanEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_268435456);
+  }
+  
+  isDisallowIncomingTrustlineEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_536870912);
+  }
+
+  isURITokenIssuerEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_1073741824);
+  }
+
+  isDisallowIncomingRemitEnabled(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_2147483648);
+  }
+  
   isDefaultRippleEnabled(flags:number) {
-      return flags && (flags & this.FLAG_8388608) == this.FLAG_8388608;
+    return this.isFlagSet(flags,this.FLAG_8388608);
   }
 
   isDepositAuthEnabled(flags:number) {
-    return flags && (flags & this.FLAG_16777216) == this.FLAG_16777216;
+    return this.isFlagSet(flags,this.FLAG_16777216);
   }
 
   isMasterKeyDisabled(flags:number) {
-    return flags && (flags & this.FLAG_1048576) == this.FLAG_1048576;
+    return this.isFlagSet(flags,this.FLAG_1048576);
   }
 
   isDisallowXRPEnabled(flags:number) {
-    return flags && (flags & this.FLAG_524288) == this.FLAG_524288;
+    return this.isFlagSet(flags,this.FLAG_524288);
   }
 
   isGlobalFreezeEnabled(flags:number) {
-    return flags && (flags & this.FLAG_4194304) == this.FLAG_4194304;
+    return this.isFlagSet(flags,this.FLAG_4194304);
   }
 
   isNoFreezeEnabled(flags:number) {
-    return flags && (flags & this.FLAG_2097152) == this.FLAG_2097152;
+    return this.isFlagSet(flags,this.FLAG_2097152);
   }
   
   isPasswordSpentEnabled(flags:number) {
-    return flags && (flags & this.FLAG_65536) == this.FLAG_65536;
+    return this.isFlagSet(flags,this.FLAG_65536);
   }
 
   isRequireAuthEnabled(flags:number) {
-    return flags && (flags & this.FLAG_262144) == this.FLAG_262144;
+    return this.isFlagSet(flags,this.FLAG_262144);
   }
 
   isRequireDestinationTagEnabled(flags:number) {
-      return flags && (flags & this.FLAG_131072) == this.FLAG_131072;
+    return this.isFlagSet(flags,this.FLAG_131072);
   }  
 
   isOfferFlagPassive(flags:number) {
-    return flags && (flags & this.FLAG_65536) == this.FLAG_65536;
+    return this.isFlagSet(flags,this.FLAG_65536);
   }
 
   isOfferFlagSell(flags:number) {
-    return flags && (flags & this.FLAG_131072) == this.FLAG_131072;
+    return this.isFlagSet(flags,this.FLAG_131072);
   }
 
   isSignerListFlagOneOwnerCount(flags:number) {
-    return flags && (flags & this.FLAG_65536) == this.FLAG_65536;
+    return this.isFlagSet(flags,this.FLAG_65536);
   }
 
   isRippleStateFlagLowReserve(flags:number) {
-    return flags && (flags & this.FLAG_65536) == this.FLAG_65536;
+    return this.isFlagSet(flags,this.FLAG_65536);
   }
 
   isRippleStateFlagHighReserve(flags:number) {
-    return flags && (flags & this.FLAG_131072) == this.FLAG_131072;
+    return this.isFlagSet(flags,this.FLAG_131072);
   }
 
   isRippleStateFlagLowAuth(flags:number) {
-    return flags && (flags & this.FLAG_262144) == this.FLAG_262144;
+    return this.isFlagSet(flags,this.FLAG_262144);
   }
 
   isRippleStateFlagHighAuth(flags:number) {
-    return flags && (flags & this.FLAG_524288) == this.FLAG_524288;
+    return this.isFlagSet(flags,this.FLAG_524288);
   }
 
   isRippleStateFlagLowNoRipple(flags:number) {
-    return flags && (flags & this.FLAG_1048576) == this.FLAG_1048576;
+    return this.isFlagSet(flags,this.FLAG_1048576);
   }
 
   isRippleStateFlagHighNoRipple(flags:number) {
-    return flags && (flags & this.FLAG_2097152) == this.FLAG_2097152;
+    return this.isFlagSet(flags,this.FLAG_2097152);
   }
 
   isRippleStateFlagLowFreeze(flags:number) {
-    return flags && (flags & this.FLAG_4194304) == this.FLAG_4194304;
+    return this.isFlagSet(flags,this.FLAG_4194304);
   }
 
   isRippleStateFlagHighFreeze(flags:number) {
-    return flags && (flags & this.FLAG_8388608) == this.FLAG_8388608;
+    return this.isFlagSet(flags,this.FLAG_8388608);
+  }
+
+  isRippleStateFlagLowDeepFreeze(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_LOW_DEEP_FREEZE);
+  }
+
+  isRippleStateFlagHighDeepFreeze(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_HIGH_DEEP_FREEZE);
+  }
+
+  collectFrozenTrustline(trustline: RippleState): void {
+    const { issuer, holder } = this.resolveIssuerAndHolder(trustline);
+    if(!issuer || !holder || !this.isHolderTrustlineFrozen(trustline, holder)) {
+      return;
+    }
+
+    this.frozenTrustlines.push({
+      issuer,
+      currency: trustline.Balance.currency,
+      account: holder,
+      deep: this.isHolderTrustlineDeepFrozen(trustline, holder)
+    });
+  }
+
+  isHolderTrustlineDeepFrozen(trustline: RippleState, holder: string): boolean {
+    const flags = trustline.Flags;
+    const lowAccount = trustline.LowLimit.issuer;
+    const highAccount = trustline.HighLimit.issuer;
+
+    // Low deep-froze → high account is blocked
+    if(holder === highAccount && this.isRippleStateFlagLowDeepFreeze(flags)) {
+      return true;
+    }
+
+    // High deep-froze → low account is blocked
+    if(holder === lowAccount && this.isRippleStateFlagHighDeepFreeze(flags)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  isHolderTrustlineFrozen(trustline: RippleState, holder: string): boolean {
+    const flags = trustline.Flags;
+    const lowAccount = trustline.LowLimit.issuer;
+    const highAccount = trustline.HighLimit.issuer;
+
+    // Low froze → high account is blocked
+    if(holder === highAccount && (this.isRippleStateFlagLowFreeze(flags) || this.isRippleStateFlagLowDeepFreeze(flags))) {
+      return true;
+    }
+
+    // High froze → low account is blocked
+    if(holder === lowAccount && (this.isRippleStateFlagHighFreeze(flags) || this.isRippleStateFlagHighDeepFreeze(flags))) {
+      return true;
+    }
+
+    return false;
+  }
+
+  resolveIssuerAndHolder(trustline: RippleState): { issuer: string, holder: string } {
+    const balance = Number.parseFloat(trustline.Balance.value);
+    let issuer: string = null;
+    let holder: string = null;
+
+    if(balance > 0) {
+      issuer = trustline.HighLimit.issuer;
+      holder = trustline.LowLimit.issuer;
+    } else if(balance < 0) {
+      issuer = trustline.LowLimit.issuer;
+      holder = trustline.HighLimit.issuer;
+    } else {
+      if(Number.parseFloat(trustline.HighLimit.value) > 0 && Number.parseFloat(trustline.LowLimit.value) == 0) {
+        issuer = trustline.LowLimit.issuer;
+        holder = trustline.HighLimit.issuer;
+      } else if(Number.parseFloat(trustline.LowLimit.value) > 0 && Number.parseFloat(trustline.HighLimit.value) == 0) {
+        issuer = trustline.HighLimit.issuer;
+        holder = trustline.LowLimit.issuer;
+      }
+    }
+
+    return { issuer, holder };
+  }
+
+  isNFTokenOfferFlagSell(flags:number) {
+    return this.isFlagSet(flags,this.FLAG_SELL_NFT);
+  }
+
+  isFlagSet(flags:number, flagToCheck:number)  {
+    return flags && Math.abs((flags & flagToCheck)) == flagToCheck;
+  }
+
+  public getCurrentLedgerIndex(): number {
+    return this.current_ledger_index;
+  }
+
+  public setCurrentLedgerIndex(index:number): void {
+      this.current_ledger_index = index;
+  }
+
+  public getCurrentLedgerHash(): string {
+      return this.current_ledger_hash;
+  }
+
+  public setCurrentLedgerHash(hash:string): void {
+      this.current_ledger_hash = hash;
+  }
+
+  public getCurrentLedgerCloseTime(): string {
+      return this.current_ledger_date;
+  }
+
+  public setCurrentLedgerCloseTime(closeTime: string): void {
+      this.current_ledger_date = closeTime;
+  }
+
+  public getCurrentLedgerCloseTimeMs(): number {
+      return this.current_ledger_time_ms;
+  }
+
+  public setCurrentLedgerCloseTimeMs(closeTimeInMs: number): void {
+      this.current_ledger_time_ms = closeTimeInMs;
   }
 }

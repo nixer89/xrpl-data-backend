@@ -1,4 +1,4 @@
-import { LedgerEntry } from "@transia/xrpl/dist/npm/models/ledger"
+import { LedgerEntry } from "xahau/dist/npm/models/ledger"
 
 export interface Currency {
     token: string,
@@ -83,4 +83,17 @@ export interface URIToken {
     Amount?: any,
     Destination?: string,
     Flags?: number
+}
+
+export interface IOU {
+    issuer: string,
+    currency: string,
+    value: string
+}
+
+export interface FrozenTrustline {
+    issuer: string,
+    currency: string,
+    account: string,
+    deep: boolean
 }

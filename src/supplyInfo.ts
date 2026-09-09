@@ -4,7 +4,7 @@ import { AdaptedLedgerObject, SupplyInfoType } from './util/types';
 import * as rippleAddressCodec from '@transia/ripple-address-codec';
 import { createHash } from 'crypto';
 import { LedgerData } from './ledgerData';
-import { LedgerEntry, AccountRoot, FeeSettings, HookDefinition, Offer, SignerList } from '@transia/xrpl/dist/npm/models/ledger';
+import { LedgerEntry, AccountRoot, FeeSettings, HookDefinition, Offer, SignerList } from 'xahau/dist/npm/models/ledger';
 
 require("log-timestamp");
 
