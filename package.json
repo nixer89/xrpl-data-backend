@@ -26,19 +26,18 @@
   "homepage": "https://github.com/nixer89/xrpl-token-tracker-backend#readme",
   "dependencies": {
     "@transia/ripple-address-codec": "^4.2.8-alpha.0",
-    "@transia/xrpl": "^2.7.3-alpha.28",
     "log-timestamp": "^0.3.0",
     "node-fetch": "^2.7.0",
     "node-schedule": "^2.1.1",
     "xahau": "^4.1.1",
-    "xrpl-client": "^2.2.0"
+    "xrpl-client": "^2.4.0"
   },
   "devDependencies": {
-    "@types/node": "^20.10.0",
+    "@types/node": "^22.20.1",
     "@types/node-fetch": "^2.6.9",
     "@types/node-schedule": "^2.1.4",
     "concurrently": "^8.2.2",
     "nodemon": "^3.0.1",
-    "typescript": "^5.3.2"
+    "typescript": "^5.9.3"
   }
 }
