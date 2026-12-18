@@ -13,7 +13,10 @@ const start = async () => {
     if(!fs.existsSync(DATA_PATH))
       fs.mkdirSync(DATA_PATH);
 
-    ledgerScanner.init();
+    ledgerScanner.init().catch(err => {
+      console.log("error in ledger scanner init:");
+      console.log(err);
+    });
   },0);
 }
 

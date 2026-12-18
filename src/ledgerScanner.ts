@@ -5,7 +5,7 @@ import { LedgerData } from './ledgerData';
 import { Client, LedgerDataRequest, LedgerRequest } from 'xrpl';
 import { NftIssuerAccounts } from './nftIssuerAccounts';
 import { SupplyInfo } from './supplyInfo';
-import { SCHEDULE_MINUTE } from './util/config';
+import { SCHEDULE_MINUTE, XRPL_NODE_URL, LEDGER_REQUEST_TIMEOUT_SECONDS, HTTP_TIMEOUT_MS } from './util/config';
 import { XrplClient } from 'xrpl-client';
 import { unlinkSync, writeFileSync } from 'fs';
 import { DATA_PATH } from './util/config';
@@ -135,7 +135,7 @@ export class LedgerScanner {
             console.log("getting ledger index with:")
             console.log("https://xrpldata.inftf.org/v1/ledgers/ledger_index?date="+time.toISOString());
 
-            let ledgerResponse = await fetch.default("https://xrpldata.inftf.org/v1/ledgers/ledger_index?date="+time.toISOString());
+            let ledgerResponse = await fetch.default("https://xrpldata.inftf.org/v1/ledgers/ledger_index?date="+time.toISOString(), {timeout: HTTP_TIMEOUT_MS});
 
             if(ledgerResponse && ledgerResponse.ok) {
               let responseJson = await ledgerResponse.json();
@@ -147,20 +147,30 @@ export class LedgerScanner {
                 ledgerIndex = responseJson.ledger_index;
                 console.log("set ledger index to: " + ledgerIndex);
 
-                let tmpClient = new Client("ws://127.0.0.1:6006");
-                await tmpClient.connect();
-                //check if the node has the ledger
-                let ledger_info_request:LedgerRequest = {
-                  command: 'ledger',
-                  ledger_index: ledgerIndex,
-                  full: false,
-                  expand: false
-                }
+                let tmpClient = new Client(XRPL_NODE_URL);
 
-                let ledger_info_response = await tmpClient.request(ledger_info_request);
+                try {
+                  await tmpClient.connect();
+                  //check if the node has the ledger
+                  let ledger_info_request:LedgerRequest = {
+                    command: 'ledger',
+                    ledger_index: ledgerIndex,
+                    full: false,
+                    expand: false
+                  }
 
-                if(!ledger_info_response || !ledger_info_response || ledger_info_response.result.ledger_index != ledgerIndex) {
-                  ledgerIndex = null;
+                  let ledger_info_response = await tmpClient.request(ledger_info_request);
+
+                  if(!ledger_info_response || !ledger_info_response.result || ledger_info_response.result.ledger_index != ledgerIndex) {
+                    ledgerIndex = null;
+                  }
+                } finally {
+                  //always close the temporary connection again
+                  try {
+                    await tmpClient.disconnect();
+                  } catch(err) {
+                    console.log(err);
+                  }
                 }
               }
             }
@@ -181,6 +191,9 @@ export class LedgerScanner {
             this.setLedgerHash(null);
         }
       
+        //set to true as soon as the data of this page is added to the totals. From then on the page must not be processed again.
+        let pageAggregationStarted:boolean = false;
+
         let ledger_data_command_binary:LedgerDataRequest = {
           command: "ledger_data",
           limit: 10000,
@@ -204,7 +217,7 @@ export class LedgerScanner {
       
         try { 
           if(!this.xrpljsClient) {
-              this.xrpljsClient = new XrplClient("ws://127.0.0.1:6006");
+              this.xrpljsClient = new XrplClient(XRPL_NODE_URL);
 
               //this.xrpljsClient = new Client("wss://xrplcluster.com");
 
@@ -231,7 +244,7 @@ export class LedgerScanner {
           //console.log("calling with: " + JSON.stringify(ledger_data_command));
           //console.time("requesting binary");
           //console.log("requesting with: " + JSON.stringify(ledger_data_command_binary))
-          let messageBinary = await this.xrpljsClient.send(ledger_data_command_binary);
+          let messageBinary = await this.xrpljsClient.send(ledger_data_command_binary, {timeoutSeconds: LEDGER_REQUEST_TIMEOUT_SECONDS});
           //console.log("length binary: " + messageBinary.state.length);
           //console.timeEnd("requesting binary");
                 
@@ -239,7 +252,7 @@ export class LedgerScanner {
 
           //console.log(JSON.stringify(await this.xrplClient.send({command: "", "__api":"state"})));
       
-          if(messageBinary && messageBinary && messageBinary.state && messageBinary.ledger_index) {
+          if(messageBinary && Array.isArray(messageBinary.state) && messageBinary.ledger_index) {
             let newledgerIndex:number = messageBinary.ledger_index;
             //console.log("marker: " + messageBinary.marker);
             let newMarker:unknown = messageBinary.marker;
@@ -251,11 +264,11 @@ export class LedgerScanner {
 
             //console.time("requesting json");
             //console.log("requesting with: " + JSON.stringify(ledger_data_command_json))
-            let messageJson = await this.xrpljsClient.send(ledger_data_command_json);
+            let messageJson = await this.xrpljsClient.send(ledger_data_command_json, {timeoutSeconds: LEDGER_REQUEST_TIMEOUT_SECONDS});
             //console.log("length json: " + messageJson.state.length);
             //console.timeEnd("requesting json");
 
-            if(messageJson && messageJson && messageJson.state && messageJson.ledger_index == messageBinary.ledger_index && messageBinary.state.length == messageJson.state.length && messageBinary.marker == messageJson.marker) {
+            if(messageJson && Array.isArray(messageJson.state) && messageJson.ledger_index == messageBinary.ledger_index && messageBinary.state.length == messageJson.state.length && messageBinary.marker == messageJson.marker) {
 
               for(let i = 0; i < messageBinary.state.length; i++) {
                 try {
@@ -270,9 +283,11 @@ export class LedgerScanner {
                   console.log(err);
                   console.log("binary: " + JSON.stringify(messageBinary.state[i]));
                   console.log("json: " + JSON.stringify(messageJson.state[i]));
-                  return;
+                  return false;
                 }
               }
+
+              pageAggregationStarted = true;
 
               //console.time("resolveLedgerData binary");
               await this.ledgerData.resolveLedgerData(messageBinary.state);
@@ -296,18 +311,22 @@ export class LedgerScanner {
             if(newledgerIndex != null && newMarker != null) {
               return this.readLedgerData(newledgerIndex, newMarker, marker, retryCounter);
             } else {
+              //only a valid page without a marker is the end of the ledger
               console.log("ALL DONE!");
               console.log("issuer size: " + this.issuerAccount.getIssuer().size);
               console.log("nft size: " + this.nftIssuerAccounts.getNFTMap().size);
               console.log("nft offer size: " + this.nftIssuerAccounts.getNFTOfferMap().size);
+
+              //the "ledger" command and the files below must use the ledger that was really scanned
+              ledgerIndex = newledgerIndex;
             }
           } else {
-              console.log("ALL DONE!");
-              console.log("issuer size: " + this.issuerAccount.getIssuer().size);
-              console.log("nft size: " + this.nftIssuerAccounts.getNFTMap().size);
-              console.log("nft offer size: " + this.nftIssuerAccounts.getNFTOfferMap().size);
+              //no valid page (for example an error response from the node). This is NOT the end of the ledger!
+              console.log("invalid ledger_data response:");
+              console.log(JSON.stringify(messageBinary).substring(0,1000));
+              throw "invalid ledger_data response";
           }
-      
+
           let ledgerCommand:LedgerRequest = {
             command: "ledger",
             ledger_index: ledgerIndex
@@ -315,12 +334,31 @@ export class LedgerScanner {
 
           console.log("LEDGER COMMAND:")
           console.log(JSON.stringify(ledgerCommand));
-                
-          let ledgerInfo = await this.xrpljsClient.send(ledgerCommand);
 
-          console.log("LEDGER INFO:");
-          console.log(JSON.stringify(ledgerInfo));
-      
+          let ledgerInfo:any = null;
+
+          //try a few times. Only this small request is repeated, the scanned pages are not read again
+          for(let attempt = 1; attempt <= 5 && !ledgerInfo; attempt++) {
+            try {
+              let ledgerResponse = await this.xrpljsClient.send(ledgerCommand, {timeoutSeconds: LEDGER_REQUEST_TIMEOUT_SECONDS});
+
+              console.log("LEDGER INFO:");
+              console.log(JSON.stringify(ledgerResponse));
+
+              if(ledgerResponse && ledgerResponse.ledger && ledgerResponse.ledger_hash)
+                ledgerInfo = ledgerResponse;
+            } catch(err) {
+              console.log(err);
+            }
+
+            if(!ledgerInfo)
+              await new Promise(resolve => setTimeout(resolve, 2000));
+          }
+
+          if(!ledgerInfo) {
+            throw "invalid ledger response";
+          }
+
           this.setLedgerIndex(ledgerIndex);
           this.setLedgerHash(ledgerInfo.ledger_hash);
           this.setLedgerCloseTime(ledgerInfo.ledger.close_time_human);
@@ -376,7 +414,13 @@ export class LedgerScanner {
         } catch(err) {
           console.log("err retrieving data. trying again with same marker.")
           console.log(err);
-          
+
+          if(pageAggregationStarted) {
+            //the data of this page is already (partly) counted. Reading the page again would count it twice, so stop this scan without saving.
+            console.log("error after the page was processed. stopping this scan. nothing was saved.");
+            return false;
+          }
+
           if(marker != null || (marker == null && ledgerIndex == null))
             return this.readLedgerData(ledgerIndex, marker, marker, retryCounter);
           else

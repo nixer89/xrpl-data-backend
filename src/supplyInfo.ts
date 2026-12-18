@@ -101,11 +101,17 @@ export class SupplyInfo {
             }
 
             if(entry.LedgerEntryType === 'Escrow') {
-              this.xrpLockedInObjects = this.xrpLockedInObjects + Number(entry.Amount);
+              //only add XRP escrows. Token escrows (IOU / MPT) have an object as Amount
+              if(typeof (entry as any).Amount === 'string' && !isNaN(Number(entry.Amount))) {
+                this.xrpLockedInObjects = this.xrpLockedInObjects + Number(entry.Amount);
+              }
             }
 
             if(entry.LedgerEntryType === 'PayChannel') {
-              this.xrpLockedInObjects = this.xrpLockedInObjects + (Number(entry.Amount) - Number(entry.Balance));
+              //only count XRP paychannels
+              if(typeof (entry as any).Amount === 'string' && !isNaN(Number(entry.Amount)) && !isNaN(Number(entry.Balance))) {
+                this.xrpLockedInObjects = this.xrpLockedInObjects + (Number(entry.Amount) - Number(entry.Balance));
+              }
             }
 
             if(entry.LedgerEntryType === 'FeeSettings') {
@@ -223,7 +229,9 @@ export class SupplyInfo {
         let supplyInfoToSave:string = JSON.stringify(this.supplyInfo);
         if(supplyInfoToSave && supplyInfoToSave.length > 0) {
 
-            fs.writeFileSync(DATA_PATH+"supplyInfo.js", supplyInfoToSave);
+            //write to a temp file first, then rename. So a reader never sees a half written file
+            fs.writeFileSync(DATA_PATH+"supplyInfo_new.js", supplyInfoToSave);
+            fs.renameSync(DATA_PATH+"supplyInfo_new.js", DATA_PATH+"supplyInfo.js");
 
             console.log("saved supply info to file system");
         } else {
@@ -342,8 +350,29 @@ export class SupplyInfo {
       return true;
     }
     
-    //if master key disabled, no regular key set and no signer list -> black holed
-    if(this.isMasterKeyDisabled(accountRoot.Flags) && !accountRoot.RegularKey && !this.signer_lists[signerListHash]) {
+    //has signer list but signer list is unable to sign!
+    let noSignerListOrSignerListBlackholed = false;
+    const signerList:SignerList = this.signer_lists[signerListHash];
+
+    if(!signerList || !signerList.SignerEntries) {
+      noSignerListOrSignerListBlackholed = true;
+    } else {
+      //check if the signers which are NOT blackholed accounts can still reach the quorum
+      let usableWeight = 0;
+
+      for(let i = 0; i < signerList.SignerEntries.length; i++) {
+        const signerEntry = signerList.SignerEntries[i].SignerEntry;
+
+        if(!this.blackholeAccounts.includes(signerEntry.Account)) {
+          usableWeight = usableWeight + Number(signerEntry.SignerWeight);
+        }
+      }
+
+      noSignerListOrSignerListBlackholed = usableWeight < signerList.SignerQuorum;
+    }
+
+    //if master key disabled, no regular key set (or set to blackholed account) and no usable signer list -> black holed
+    if(this.isMasterKeyDisabled(accountRoot.Flags) && (!accountRoot.RegularKey || this.blackholeAccounts.includes(accountRoot.RegularKey)) && noSignerListOrSignerListBlackholed) {
       return true;
     }
 

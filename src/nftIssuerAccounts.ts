@@ -157,24 +157,13 @@ export class NftIssuerAccounts {
               fileNumber++;
             }
 
-            for(let i = 1; i < 100; i++) {
-              try {
-                let exists = fs.existsSync(DATA_PATH+"nfts/nftData_"+i+".js");
-                if(exists) {
-                  fs.rmSync(DATA_PATH+"nfts/nftData_"+i+".js");
-                } else {
-                  break;
-                }
-              } catch(err) {
-                console.log("error deleting old nft data files");
-                console.log(err);
-              }
-              
-            }
-  
+            //move the new files over the old ones (rename replaces the old file in one step)
             for(let i = 1; i < fileNumber; i++) {
-              fs.copyFileSync(DATA_PATH+"nfts/new/nftData_"+i+".js", DATA_PATH+"nfts/nftData_"+i+".js");
+              fs.renameSync(DATA_PATH+"nfts/new/nftData_"+i+".js", DATA_PATH+"nfts/nftData_"+i+".js");
             }
+
+            //delete left over files with a higher number from an older ledger
+            this.deleteStaleFiles("nftData_", fileNumber);
             
             console.timeEnd("saveNFTDataToFS");
   
@@ -183,6 +172,8 @@ export class NftIssuerAccounts {
           }
   
           let offerMapToSave:Map<string, NFTokenOffer> = new Map(this.nftOfferMap);
+          let firstStaleOfferFile = 1;
+
           if(offerMapToSave && offerMapToSave.size > 0) {
             
             let nftOfferData:any = {
@@ -215,9 +206,12 @@ export class NftIssuerAccounts {
               fileNumber++;
             }
 
+            //move the new files over the old ones (rename replaces the old file in one step)
             for(let i = 1; i < fileNumber; i++) {
-              fs.copyFileSync(DATA_PATH+"nfts/new/nftOffers_"+i+".js", DATA_PATH+"nfts/nftOffers_"+i+".js")
+              fs.renameSync(DATA_PATH+"nfts/new/nftOffers_"+i+".js", DATA_PATH+"nfts/nftOffers_"+i+".js")
             }
+
+            firstStaleOfferFile = fileNumber;
 
             //delete new entries
             if(fs.existsSync(DATA_PATH+"nfts/new"))
@@ -228,9 +222,27 @@ export class NftIssuerAccounts {
           } else {
             console.log("nft data is empty!");
           }
+
+          //delete left over offer files with a higher number from an older ledger (all of them if there are no offers)
+          this.deleteStaleFiles("nftOffers_", firstStaleOfferFile);
         }
       } catch(err) {
         console.log(err);
+      }
+    }
+
+    private deleteStaleFiles(filePrefix:string, startNumber:number): void {
+      for(let i = startNumber; i < startNumber+1000; i++) {
+        try {
+          if(fs.existsSync(DATA_PATH+"nfts/"+filePrefix+i+".js")) {
+            fs.rmSync(DATA_PATH+"nfts/"+filePrefix+i+".js");
+          } else {
+            break;
+          }
+        } catch(err) {
+          console.log("error deleting old nft files: " + filePrefix);
+          console.log(err);
+        }
       }
     }
 

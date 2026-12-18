@@ -70,13 +70,14 @@ export class LedgerData {
             let ledgerObject:AdaptedLedgerObject = ledgerState[i];
             if(this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()]) {
               //add entry to existing one
-              let size = Buffer.from(ledgerObject.data, 'utf8').length;
+              //data is a hex string: 2 characters per byte
+              let size = ledgerObject.data.length / 2;
 
               this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()].size += size;
               this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()].count += 1;
             } else {
               //create new entry
-              let size = Buffer.from(ledgerObject.data, 'utf8').length;;
+              let size = ledgerObject.data.length / 2;
               
               let newLedgerObject:any = {
                 count: 1,
@@ -158,9 +159,10 @@ export class LedgerData {
               this.ammTrustlines.set(ammAccount, [trustline]);
             }
           }
-        } else {
-          this.collectFrozenTrustline(trustline);
         }
+
+        //AMM trustlines can be frozen too, so check all trustlines
+        this.collectFrozenTrustline(trustline);
       }
 
       if("accountroot" === ledgerObject.LedgerEntryType.toLowerCase()) {
@@ -471,6 +473,12 @@ export class LedgerData {
       this.objectsScannedAbove16 = {};
     }
 
+    //write to a temp file first, then rename. So a reader never sees a missing or half written file
+    private writeFileAtomic(fileName:string, content:string): void {
+      fs.writeFileSync(DATA_PATH+fileName+"_new.js", content);
+      fs.renameSync(DATA_PATH+fileName+"_new.js", DATA_PATH+fileName+".js");
+    }
+
     public async saveLedgerDataToFS(): Promise<void> {
       try {
         if(this.ledgerData) {
@@ -483,7 +491,7 @@ export class LedgerData {
             ledger_data: this.ledgerData
           };
 
-          fs.writeFileSync(DATA_PATH+"ledgerData.js", JSON.stringify(ledger_data));
+          this.writeFileAtomic("ledgerData", JSON.stringify(ledger_data));
 
           console.log("saved ledger data to file system");
         } else {
@@ -494,10 +502,16 @@ export class LedgerData {
       }
 
       try {
-        let escrowsToSave:string = JSON.stringify({escrows: this.escrows});
+        let escrowsToSave:string = JSON.stringify({
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+          escrows: this.escrows
+        });
         if(escrowsToSave && escrowsToSave.length > 0) {
 
-            fs.writeFileSync(DATA_PATH+"escrows.js", escrowsToSave);
+            this.writeFileAtomic("escrows", escrowsToSave);
 
             console.log("saved escrows to file system");
         } else {
@@ -518,7 +532,7 @@ export class LedgerData {
             offers: this.offers
           };
 
-            fs.writeFileSync(DATA_PATH+"offers.js", JSON.stringify(offer_data));
+            this.writeFileAtomic("offers", JSON.stringify(offer_data));
 
             console.log(this.offers.length + " offers saved to file system");
         } else {
@@ -578,12 +592,13 @@ export class LedgerData {
                   value: ""
                 }
 
+                //keep the exact value string from the ledger. A number can not hold all 16 digits
                 if(balanceValue > 0) {
                     newAsset.issuer = trustline.HighLimit.issuer;
-                    newAsset.value = balanceValue.toString();
+                    newAsset.value = trustline.Balance.value;
                 } else if (balanceValue < 0) {
                   newAsset.issuer = trustline.LowLimit.issuer;
-                  newAsset.value = (balanceValue*-1).toString();
+                  newAsset.value = trustline.Balance.value.startsWith("-") ? trustline.Balance.value.substring(1) : trustline.Balance.value;
                 } else {
                   //trustline has 0 balance
                   newAsset.issuer = trustline.HighLimit.issuer === ammAccount ? trustline.LowLimit.issuer : trustline.HighLimit.issuer;
@@ -623,9 +638,7 @@ export class LedgerData {
             amm_pools: this.ammPools
           };
 
-            fs.rmSync(DATA_PATH+"amm_pools.js", { force: true });
-
-            fs.writeFileSync(DATA_PATH+"amm_pools.js", JSON.stringify(amm_data));
+            this.writeFileAtomic("amm_pools", JSON.stringify(amm_data));
 
             console.log(this.ammPools.length + " AMM pools saved to file system");
         } else {
@@ -652,9 +665,7 @@ export class LedgerData {
             transfer_rate: rateArray
           };
 
-          fs.rmSync(DATA_PATH+"transfer_rate.js", { force: true });
-
-          fs.writeFileSync(DATA_PATH+"transfer_rate.js", JSON.stringify(transfer_rate));
+          this.writeFileAtomic("transfer_rate", JSON.stringify(transfer_rate));
 
           console.log(rateArray.length + " transfer rates saved to file system");
         } else {
@@ -675,9 +686,7 @@ export class LedgerData {
             token_escrow_enabled: this.tokenEscrowEnabled
           };
 
-          fs.rmSync(DATA_PATH+"token_escrow.js", { force: true });
-
-          fs.writeFileSync(DATA_PATH+"token_escrow.js", JSON.stringify(tokenEscrow));
+          this.writeFileAtomic("token_escrow", JSON.stringify(tokenEscrow));
 
           console.log(this.tokenEscrowEnabled.length + " token_escrow_enabled accounts saved to file system");
         } else {
@@ -696,8 +705,7 @@ export class LedgerData {
           frozen_accounts: this.frozenAccounts
         };
 
-        fs.rmSync(DATA_PATH+"frozen_accounts.js", { force: true });
-        fs.writeFileSync(DATA_PATH+"frozen_accounts.js", JSON.stringify(frozenAccountsData));
+        this.writeFileAtomic("frozen_accounts", JSON.stringify(frozenAccountsData));
 
         console.log(this.frozenAccounts.length + " globally frozen accounts saved to file system");
       } catch(err) {
@@ -713,8 +721,7 @@ export class LedgerData {
           frozen_trustlines: this.frozenTrustlines
         };
 
-        fs.rmSync(DATA_PATH+"frozen_trustlines.js", { force: true });
-        fs.writeFileSync(DATA_PATH+"frozen_trustlines.js", JSON.stringify(frozenTrustlinesData));
+        this.writeFileAtomic("frozen_trustlines", JSON.stringify(frozenTrustlinesData));
 
         console.log(this.frozenTrustlines.length + " frozen trustlines saved to file system");
       } catch(err) {

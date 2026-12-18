@@ -137,7 +137,7 @@ export class AccountNames {
     public async loadBithompServiceNames() :Promise<void> {
         try {
             console.log("load service names from bithomp");
-            let bithompResponse = await fetch.default("https://bithomp.com/api/v2/services/addresses", {headers: { "x-bithomp-token": config.BITHOMP_TOKEN }})
+            let bithompResponse = await fetch.default("https://bithomp.com/api/v2/services/addresses", {headers: { "x-bithomp-token": config.BITHOMP_TOKEN }, timeout: config.HTTP_TIMEOUT_MS})
             
             console.log("bithomp SERVICE names status: " + bithompResponse.status);
 
@@ -177,7 +177,7 @@ export class AccountNames {
     private async loadXRPScanNames() :Promise<void> {
         try {
             console.log("load xrpscan names");
-            let xrpscanResponse:any = await fetch.default("https://api.xrpscan.com/api/v1/names/well-known")
+            let xrpscanResponse:any = await fetch.default("https://api.xrpscan.com/api/v1/names/well-known", {timeout: config.HTTP_TIMEOUT_MS})
             
             if(xrpscanResponse && xrpscanResponse.ok) {
                 let knownServices:any[] = await xrpscanResponse.json();
@@ -257,7 +257,7 @@ export class AccountNames {
                     console.log("this.resolveKycCounter: " + this.resolveKycCounter);
 
                 //console.log("RESOLVING KYC FOR: " + xrplAccount);
-                let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + xrplAccount + "?include_globalid=true")
+                let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + xrplAccount + "?include_globalid=true", {timeout: config.HTTP_TIMEOUT_MS})
                 
                 if(kycResponse && kycResponse.ok) {
                     let kycInfo:any = await kycResponse.json();
@@ -277,7 +277,7 @@ export class AccountNames {
             if(this.kycDistributorMap && this.kycDistributorMap.has(xrplAccount) && this.kycDistributorMap.get(xrplAccount) != null && !this.kycMap.has(this.kycDistributorMap.get(xrplAccount))) {
                 let distributorAccount:string = this.kycDistributorMap.get(xrplAccount);
                 //console.log("resolving kyc for distributor account: " + distributorAccount);
-                let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + distributorAccount + "?include_globalid=true")
+                let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + distributorAccount + "?include_globalid=true", {timeout: config.HTTP_TIMEOUT_MS})
                 
                 if(kycResponse && kycResponse.ok) {
                     let kycInfo:any = await kycResponse.json();

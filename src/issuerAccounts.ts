@@ -15,6 +15,9 @@ export class IssuerAccounts {
 
     private issuers: Map<string, IssuerData> = new Map();
 
+    //accounts with lsfAllowTrustLineLocking. Applied to the issuer entries when saving
+    private escrowEnabledAccounts: Set<string> = new Set();
+
     private current_ledger_index: number;
     private current_ledger_date: string;
     private current_ledger_time_ms: number;
@@ -101,7 +104,7 @@ export class IssuerAccounts {
         const accRoot = accountRoots[k];
 
         if(this.isAllowTrustLineLockingEnabled(accRoot.Flags)) {
-          this.enableIssuerTokenEscrow(accRoot.Account)
+          this.escrowEnabledAccounts.add(accRoot.Account);
         }
       }
     }
@@ -121,7 +124,7 @@ export class IssuerAccounts {
         this.addExistingIssuer(issuer, amount);
       } else {
         // add issuer now but remove him later if the issued value is 0!
-        this.addNewIssuer(issuer, amount, 1, 0, 1, false);
+        this.addNewIssuer(issuer, amount, 1, 0, (amount > 0 ? 1 : 0), false);
 
         if(amount > 0) {
           //initialize user name to have faster access later on
@@ -154,16 +157,6 @@ export class IssuerAccounts {
       this.addNewIssuer(issuer, newAmount, ++issuerData.trustlines, issuerData.offers, (amount > 0 ? ++issuerData.holders : issuerData.holders), issuerData.escrowEnabled);
     }
 
-    private enableIssuerTokenEscrow(issuer: string) {
-      if(this.hasIssuer(issuer)) {
-        let issuerData:IssuerData = this.getIssuerData(issuer);
-        //console.log("setting issuer old");
-        this.addNewIssuer(issuer, issuerData.amount, issuerData.trustlines, issuerData.offers, issuerData.holders, true);
-      } else {
-        this.addNewIssuer(issuer, 0, 0, 0, 0, true);
-      }
-    }
-
     private increaseOfferCount(issuer: string) {
       if(this.hasIssuer(issuer)) {
         let issuerData:IssuerData = this.getIssuerData(issuer);
@@ -181,6 +174,7 @@ export class IssuerAccounts {
 
   public clearIssuer() {
       this.issuers.clear();
+      this.escrowEnabledAccounts.clear();
       this.accountInfo.resetResolveCounters();
   }
 
@@ -233,8 +227,11 @@ export class IssuerAccounts {
             };
 
             mapToSave.forEach((value, key, map) => {
-                if(value.amount > 0)
+                if(value.amount > 0) {
+                  //key is "issuer_currency". The flag is set on the issuer account
+                  value.escrowEnabled = this.escrowEnabledAccounts.has(key.substring(0, key.indexOf("_")));
                   issuerData["issuers"][key] = value;
+                }
             });
 
             fs.writeFileSync(DATA_PATH+"issuerData_new.js", JSON.stringify(issuerData));
