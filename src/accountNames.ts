@@ -2,8 +2,8 @@ import * as config from './util/config'
 import * as fetch from 'node-fetch';
 import * as scheduler from 'node-schedule';
 import * as fs from 'fs';
-import { IssuerVerification } from './util/types';
 import { DATA_PATH } from './util/config';
+import { stageFile } from './util/fileStore';
 
 require("log-timestamp");
 
@@ -11,14 +11,32 @@ export class AccountNames {
 
     private static _instance: AccountNames;
 
-    private bithompServiceNames:Map<string, IssuerVerification> = new Map();
-    private xrpscanUserNames:Map<string, IssuerVerification> = new Map();
     //private bithompUserNames:Map<string, IssuerVerification> = new Map();
     private kycMap:Map<string, boolean> = new Map();
     private kycDistributorMap:Map<string, string> = new Map();
 
+    //accounts which wait for their kyc lookup. The lookups run in the background, one after the other.
+    //So a slow or not working kyc API can not block the ledger scan.
+    private kycQueue:string[] = [];
+    private kycQueuedAccounts:Set<string> = new Set();
+    private kycLookupsRunning:boolean = false;
+
+    //account -> time (ms). The lookup of this account failed and is not tried again before this time
+    private kycRetryNotBefore:Map<string, number> = new Map();
+    //no lookups before this time (ms). Set when the kyc API does not work
+    private kycPausedUntil:number = 0;
+    private kycFailuresInARow:number = 0;
+
+    //only resolve 5k accounts per scan
+    static readonly MAX_KYC_LOOKUPS_PER_SCAN = 5000;
+    //the kyc API is seen as "not working" after this number of failed lookups in a row...
+    static readonly MAX_KYC_FAILURES_IN_A_ROW = 5;
+    //...then no lookups are sent for this time
+    static readonly KYC_PAUSE_MS = 15 * 60 * 1000;
+    //a lookup which was rejected for a single account is not sent again for this time
+    static readonly KYC_RETRY_REJECTED_AFTER_MS = 24 * 60 * 60 * 1000;
+
     public resolveKycCounter:number = 0;
-    public resolveBithompCounter:number = 0;
 
     private constructor() {
         //init kyc distributor account
@@ -88,10 +106,8 @@ export class AccountNames {
     }
 
     public async init(): Promise<void> {
-        scheduler.scheduleJob("reloadUserNames1", {hour: 6 , minute: 59, second: 0}, () => this.resolveAllUserNames(true));
         scheduler.scheduleJob("reloadKYC", {dayOfWeek: 4, hour: 0, minute: 59, second: 0}, () => this.resetKyc());
         //await this.loadBithompUserNamesFromFS();
-        await this.resolveAllUserNames();
         await this.loadKycDataFromFS();
     }
 
@@ -106,100 +122,6 @@ export class AccountNames {
         } catch(err) {
             console.log(err);
             console.log("some weird error happened while resetting KYC!");
-        }
-    }
-
-    public async resolveAllUserNames(deleteEmptyNames?: boolean): Promise<void> {
-        try {
-            //load bithomp services
-            //await this.loadBithompServiceNames();
-            
-            //load xrpscan services
-            await this.loadXRPScanNames();
-            await this.loadBithompServiceNames();
-
-            /**
-            if(deleteEmptyNames) {
-                //reset all unkown accounts
-                let iteratorMap: Map<string,IssuerVerification> = new Map(this.bithompUserNames);
-                iteratorMap.forEach((value, key, map) => {
-                    if(value == null || value.username == null || value.username.trim().length == 0)
-                        this.bithompUserNames.delete(key);
-                });
-            }
-            */
-        } catch(err) {
-            console.log(err);
-            console.log("some weird error happened!");
-        }
-    }
-
-    public async loadBithompServiceNames() :Promise<void> {
-        try {
-            console.log("load service names from bithomp");
-            let bithompResponse = await fetch.default("https://bithomp.com/api/v2/services/addresses", {headers: { "x-bithomp-token": config.BITHOMP_TOKEN }, timeout: config.HTTP_TIMEOUT_MS})
-            
-            console.log("bithomp SERVICE names status: " + bithompResponse.status);
-
-            if(bithompResponse && bithompResponse.status === 200) {
-                let knownServices:any = await bithompResponse.json();
-
-                if(knownServices) {
-
-                    console.log("total bithomp services known: " + knownServices["total"]);
-
-                    let addresses = knownServices["addresses"];
-
-                    if(addresses) {
-                        console.log("we have addresses!")
-                        for (var account in addresses) {
-                            if (addresses.hasOwnProperty(account)) {
-                                let mainName:string = addresses[account].name;
-                                let domain:string = addresses[account].domain;
-                                let twitter:string = addresses[account].socialAccounts ? addresses[account].socialAccounts.twitter : null;
-
-                                if(mainName) {
-                                    this.bithompServiceNames.set(account, {resolvedBy: "Bithomp", account: account, username: mainName, domain: domain, twitter: twitter, verified: true});
-                                }
-                            }
-                        }
-                    }
-                }
-
-                console.log("bithomp service names: " + this.bithompServiceNames.size);
-            }
-        } catch(err) {
-            console.log("err retrieving addresse from bithomp");
-            console.log(err);
-        }
-    }
-
-    private async loadXRPScanNames() :Promise<void> {
-        try {
-            console.log("load xrpscan names");
-            let xrpscanResponse:any = await fetch.default("https://api.xrpscan.com/api/v1/names/well-known", {timeout: config.HTTP_TIMEOUT_MS})
-            
-            if(xrpscanResponse && xrpscanResponse.ok) {
-                let knownServices:any[] = await xrpscanResponse.json();
-                if(knownServices) {
-                    for(let i = 0; i < knownServices.length; i++) {
-                        let address:string = knownServices[i].account;
-                        let name:string = knownServices[i].name;
-                        let domain:string = knownServices[i].domain;
-                        let twitter:string = knownServices[i].twitter;
-                        let verified:boolean = knownServices[i].verified;
-
-                        if(address && name && address.length > 0 && name.length > 0) {
-                            this.xrpscanUserNames.set(address, {resolvedBy: "XRPScan", account: address, username: name, domain: domain, twitter: twitter, verified: verified});
-                        }
-                    }
-                }
-            }
-
-            console.log("xrpscan names: " + this.xrpscanUserNames.size);
-        } catch(err) {
-            console.log("err retrieving addresse from xrpscan");
-            console.log(err);
         }
     }
 
@@ -244,58 +166,144 @@ export class AccountNames {
     }
      */
 
-    async resolveKycStatus(xrplAccount: string): Promise<void> {
+    /**
+     * Queues the kyc lookup of the account (and of its distributor account) if the status is not known yet.
+     * Returns immediately. The lookups run in the background.
+     */
+    public resolveKycStatus(xrplAccount: string): void {
+        this.queueKycLookup(xrplAccount);
+
+        //resolve distributor account status!
+        let distributorAccount:string = this.kycDistributorMap.get(xrplAccount);
+
+        if(distributorAccount != null)
+            this.queueKycLookup(distributorAccount);
+    }
+
+    private queueKycLookup(xrplAccount: string): void {
+        if(this.kycMap.has(xrplAccount) || this.kycQueuedAccounts.has(xrplAccount))
+            return;
+
+        if(this.resolveKycCounter >= AccountNames.MAX_KYC_LOOKUPS_PER_SCAN)
+            return;
+
+        let now = Date.now();
+
+        if(now < this.kycPausedUntil)
+            return;
+
+        let retryNotBefore:number = this.kycRetryNotBefore.get(xrplAccount);
+
+        if(retryNotBefore != null) {
+            if(now < retryNotBefore)
+                return;
+
+            this.kycRetryNotBefore.delete(xrplAccount);
+        }
+
+        this.resolveKycCounter++;
+
+        if(this.resolveKycCounter == AccountNames.MAX_KYC_LOOKUPS_PER_SCAN)
+            console.log("this.resolveKycCounter: " + this.resolveKycCounter + ". No more kyc lookups for this scan.");
+
+        this.kycQueuedAccounts.add(xrplAccount);
+        this.kycQueue.push(xrplAccount);
+
+        this.startKycLookups();
+    }
+
+    private startKycLookups(): void {
+        if(this.kycLookupsRunning)
+            return;
+
+        this.kycLookupsRunning = true;
+
+        this.runKycLookups().catch(err => {
+            console.log("error while resolving kyc status");
+            console.log(err);
+        }).then(() => {
+            this.kycLookupsRunning = false;
+
+            //accounts which were added in the last moment
+            if(this.kycQueue.length > 0)
+                this.startKycLookups();
+        });
+    }
+
+    private async runKycLookups(): Promise<void> {
+        while(this.kycQueue.length > 0) {
+            let xrplAccount:string = this.kycQueue.shift();
+
+            try {
+                await this.loadKycStatus(xrplAccount);
+            } finally {
+                this.kycQueuedAccounts.delete(xrplAccount);
+            }
+        }
+    }
+
+    private async loadKycStatus(xrplAccount: string): Promise<void> {
+        //true: the kyc API itself has a problem (not reachable, too slow, overloaded). false: only this account was rejected
+        let apiProblem:boolean = true;
+
         try {
-            if(this.resolveKycCounter > 5000) //only resolve 10k accounts at a time
-                    return;
+            //console.log("RESOLVING KYC FOR: " + xrplAccount);
+            let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + xrplAccount + "?include_globalid=true", {signal: AbortSignal.timeout(config.HTTP_TIMEOUT_MS)})
 
-            if(!this.kycMap.has(xrplAccount)) {
+            if(kycResponse && kycResponse.ok) {
+                let kycInfo:any = await kycResponse.json();
 
-                this.resolveKycCounter++;
-
-                if(this.resolveKycCounter%5000 ==0)
-                    console.log("this.resolveKycCounter: " + this.resolveKycCounter);
-
-                //console.log("RESOLVING KYC FOR: " + xrplAccount);
-                let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + xrplAccount + "?include_globalid=true", {timeout: config.HTTP_TIMEOUT_MS})
-                
-                if(kycResponse && kycResponse.ok) {
-                    let kycInfo:any = await kycResponse.json();
-            
-                    //console.log("resolved: " + JSON.stringify(kycInfo));
-                    if(kycInfo) {
-                        this.kycMap.set(xrplAccount, kycInfo.kycApproved)
-                    } else {
-                        this.kycMap.set(xrplAccount, null);
-                    }
-
-                    //console.log("kycMap size: " + this.kycMap.size);
+                //console.log("resolved: " + JSON.stringify(kycInfo));
+                if(kycInfo) {
+                    this.kycMap.set(xrplAccount, kycInfo.kycApproved)
+                } else {
+                    this.kycMap.set(xrplAccount, null);
                 }
+
+                this.kycFailuresInARow = 0;
+
+                //console.log("kycMap size: " + this.kycMap.size);
+                return;
             }
 
-            //resolve distributor account status!
-            if(this.kycDistributorMap && this.kycDistributorMap.has(xrplAccount) && this.kycDistributorMap.get(xrplAccount) != null && !this.kycMap.has(this.kycDistributorMap.get(xrplAccount))) {
-                let distributorAccount:string = this.kycDistributorMap.get(xrplAccount);
-                //console.log("resolving kyc for distributor account: " + distributorAccount);
-                let kycResponse:any = await fetch.default("https://xumm.app/api/v1/platform/kyc-status/" + distributorAccount + "?include_globalid=true", {timeout: config.HTTP_TIMEOUT_MS})
-                
-                if(kycResponse && kycResponse.ok) {
-                    let kycInfo:any = await kycResponse.json();
-            
-                    //console.log("resolved: " + JSON.stringify(kycInfo));
-                    if(kycInfo) {
-                        this.kycMap.set(distributorAccount, kycInfo.kycApproved)
-                    } else {
-                        this.kycMap.set(distributorAccount, null);
-                    }
+            let status:number = kycResponse ? kycResponse.status : 0;
+            console.log("kyc status for " + xrplAccount + " not resolved. http status: " + status);
 
-                    //console.log("kycMap size: " + this.kycMap.size);
-                }
-            }
+            apiProblem = !(status >= 400 && status < 500 && status != 429);
         } catch(err) {
             console.log("err retrieving kyc status for " + xrplAccount);
             console.log(err);
-        }   
+        }
+
+        if(!apiProblem) {
+            //the API works, but it does not answer for this account. Do not ask again with every scan
+            this.kycFailuresInARow = 0;
+            this.kycRetryNotBefore.set(xrplAccount, Date.now() + AccountNames.KYC_RETRY_REJECTED_AFTER_MS);
+            return;
+        }
+
+        this.kycFailuresInARow++;
+
+        if(this.kycFailuresInARow >= AccountNames.MAX_KYC_FAILURES_IN_A_ROW) {
+            //the API does not work right now. Stop here, the waiting accounts are queued again by one of the next scans
+            console.log("kyc lookups failed " + this.kycFailuresInARow + " times in a row. No kyc lookups for the next " + (AccountNames.KYC_PAUSE_MS / 60000) + " minutes. " + this.kycQueue.length + " waiting lookups dropped.");
+
+            this.kycFailuresInARow = 0;
+            this.kycPausedUntil = Date.now() + AccountNames.KYC_PAUSE_MS;
+            this.kycQueue = [];
+            this.kycQueuedAccounts.clear();
+        }
+    }
+
+    /**
+     * Waits until all queued kyc lookups are done, but not longer than maxWaitMs
+     */
+    public async waitForKycLookups(maxWaitMs: number): Promise<void> {
+        let waitUntil = Date.now() + maxWaitMs;
+
+        while((this.kycLookupsRunning || this.kycQueue.length > 0) && Date.now() < waitUntil) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
     }
 
     /**
@@ -357,21 +365,18 @@ export class AccountNames {
 
      */
 
+    //an error is not caught here: the scan must not be published when one of its files can not be written
     public async saveKycDataToFS(): Promise<void> {
-        try {
-            if(this.kycMap && this.kycMap.size > 0) {
-                console.log("saving " + this.kycMap.size + " kycMap accounts!")
-                let kycData:any = {};
-                this.kycMap.forEach((value, key, map) => {
-                    kycData[key] = value;
-                });
-                fs.writeFileSync(DATA_PATH+"kycData_new.js", JSON.stringify(kycData));
-                fs.renameSync(DATA_PATH+"kycData_new.js", DATA_PATH+"kycData.js");
+        if(this.kycMap && this.kycMap.size > 0) {
+            console.log("saving " + this.kycMap.size + " kycMap accounts!")
+            let kycData:any = {};
+            this.kycMap.forEach((value, key, map) => {
+                kycData[key] = value;
+            });
 
-                console.log("saved " + this.kycMap.size + " kyc data to file system");
-            }
-        } catch(err) {
-            console.log(err);
+            stageFile("kycData", JSON.stringify(kycData));
+
+            console.log("saved " + this.kycMap.size + " kyc data to file system");
         }
     }
 
@@ -401,7 +406,6 @@ export class AccountNames {
     }
 
     public resetResolveCounters() {
-        this.resolveBithompCounter = 0;
         this.resolveKycCounter = 0;
     }
 }

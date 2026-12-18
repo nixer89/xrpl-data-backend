@@ -56,6 +56,15 @@ export interface AdaptedLedgerObject {
     parsed: LedgerEntry
 }
 
+//the fields of an AccountRoot which are still needed after the scan
+export interface AccountSummary {
+    Account: string,
+    Balance: string,
+    OwnerCount: number,
+    Flags: number,
+    RegularKey?: string
+}
+
 export interface SupplyInfoType {
     ledger: number,
     closeTimeHuman: string,

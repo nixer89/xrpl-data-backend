@@ -67,4 +67,8 @@ export class LargeMap<K, V> {
         yield* this.maps[i].values();
       }
     }
+
+    public clear(): void {
+      this.maps = [new Map()];
+    }
 }

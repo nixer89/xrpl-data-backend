@@ -1,10 +1,36 @@
-import * as fs from 'fs';
-import { DATA_PATH } from './util/config';
-import { AdaptedLedgerObject, AMMPool, FrozenTrustline, IOU } from './util/types';
+import { AccountSummary, AdaptedLedgerObject, AMMPool, FrozenTrustline, IOU } from './util/types';
 import { AccountRoot, AMM, RippleState } from 'xrpl/dist/npm/models/ledger';
 import { LargeMap } from './util/largeMap';
+import { stageFile, stageJsonArrayFile } from './util/fileStore';
 
 require("log-timestamp");
+
+//what is known about one LedgerEntryType. Looked up once per ledger object, so the names do not have to be built again and again
+interface EntryTypeData {
+    //LedgerEntryType in lower case = the key of this type in the ledger data
+    name: string,
+    //the entry of this type in the ledger data: count, size, property_count, special_data, flags, ...
+    statistics: any,
+    //the "property_count" entry of the statistics
+    propertyCount: any,
+    //property -> accounts which were already seen in this property
+    uniqueAccounts: Map<string, LargeMap<string,number>>,
+    //property of "special_data" -> exact sum in drops
+    exactTotals: Map<string, bigint>,
+    //properties of "special_data" which got a value that is not a whole number of drops. For them only the normal number is known
+    inexactTotals: Set<string>,
+
+    isAccountRoot: boolean,
+    isRippleState: boolean,
+    isOffer: boolean,
+    isDirectoryNode: boolean,
+    isNFTokenPage: boolean,
+    isNFTokenOffer: boolean,
+    isLedgerHashes: boolean,
+    isSignerList: boolean,
+    isEscrow: boolean,
+    isAmm: boolean
+}
 
 export class LedgerData {
 
@@ -24,9 +50,8 @@ export class LedgerData {
     private frozenAccounts:string[] = [];
     private frozenTrustlines:FrozenTrustline[] = [];
 
-    private uniqueAccountProperties:string[] = ["Account","Destination","Owner","Authorize","NFTokenMinter","RegularKey"];
-    //one entry per account, so the inner maps can grow above the size limit of a single Map
-    private uniqueAccounts:Map<string,LargeMap<string,number>> = new Map();
+    //LedgerEntryType -> data of this type
+    private entryTypes:Map<string, EntryTypeData> = new Map();
     private scannedObjects:number = 0;
     private objectsScanned:any = {};
     private objectsScannedAbove16:any = {};
@@ -58,6 +83,9 @@ export class LedgerData {
     FLAG_LOW_DEEP_FREEZE = 0x02000000;
     FLAG_HIGH_DEEP_FREEZE = 0x04000000;
 
+    //lsfLowFreeze, lsfHighFreeze, lsfLowDeepFreeze and lsfHighDeepFreeze
+    FLAGS_ANY_FREEZE = 4194304 | 8388608 | 0x02000000 | 0x04000000;
+
     private constructor() { }
 
     public static get Instance(): LedgerData
@@ -70,34 +98,25 @@ export class LedgerData {
 
         for(let i = 0; i < ledgerState.length; i++) {
             let ledgerObject:AdaptedLedgerObject = ledgerState[i];
-            if(this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()]) {
-              //add entry to existing one
-              //data is a hex string: 2 characters per byte
-              let size = ledgerObject.data.length / 2;
+            let parsed:any = ledgerObject.parsed;
+            let entryType:EntryTypeData = this.entryTypes.get(parsed.LedgerEntryType);
 
-              this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()].size += size;
-              this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()].count += 1;
-            } else {
-              //create new entry
-              let size = ledgerObject.data.length / 2;
-              
-              let newLedgerObject:any = {
-                count: 1,
-                size: size,
-                percentage: 0
-              }
-
-              this.getLedgerData()[ledgerObject.parsed.LedgerEntryType.toLowerCase()] = newLedgerObject;
+            if(!entryType) {
+              entryType = this.createEntryType(parsed.LedgerEntryType);
             }
 
-            this.addAdditionalData(ledgerObject.parsed);
+            //data is a hex string: 2 characters per byte
+            entryType.statistics.size += ledgerObject.data.length / 2;
+            entryType.statistics.count += 1;
+
+            this.addAdditionalData(parsed, entryType);
 
             this.scannedObjects++;
 
-            if(this.objectsScanned[ledgerObject.parsed.LedgerEntryType]) {
-              this.objectsScanned[ledgerObject.parsed.LedgerEntryType] += 1;
+            if(this.objectsScanned[parsed.LedgerEntryType]) {
+              this.objectsScanned[parsed.LedgerEntryType] += 1;
             } else {
-              this.objectsScanned[ledgerObject.parsed.LedgerEntryType] = 1;
+              this.objectsScanned[parsed.LedgerEntryType] = 1;
             }
 
             if(this.scannedObjects%1_000_000 == 0) {
@@ -110,46 +129,81 @@ export class LedgerData {
         //console.log(JSON.stringify(this.getLedgerData()));
     }
 
-    addAdditionalData(ledgerObject: any) {
+    private createEntryType(ledgerEntryType:string): EntryTypeData {
+      let name = ledgerEntryType.toLowerCase();
+
+      if(!this.ledgerData[name]) {
+        this.ledgerData[name] = {
+          count: 0,
+          size: 0,
+          percentage: 0
+        };
+      }
+
+      let entryType:EntryTypeData = {
+        name: name,
+        statistics: this.ledgerData[name],
+        propertyCount: null,
+        uniqueAccounts: new Map(),
+        exactTotals: new Map(),
+        inexactTotals: new Set(),
+        isAccountRoot: "accountroot" === name,
+        isRippleState: "ripplestate" === name,
+        isOffer: "offer" === name,
+        isDirectoryNode: "directorynode" === name,
+        isNFTokenPage: "nftokenpage" === name,
+        isNFTokenOffer: "nftokenoffer" === name,
+        isLedgerHashes: "ledgerhashes" === name,
+        isSignerList: "signerlist" === name,
+        isEscrow: "escrow" === name,
+        isAmm: "amm" === name
+      };
+
+      this.entryTypes.set(ledgerEntryType, entryType);
+
+      return entryType;
+    }
+
+    addAdditionalData(ledgerObject: any, entryType: EntryTypeData) {
 
       for (var property in ledgerObject) {
         if (ledgerObject.hasOwnProperty(property)) {
-          this.addAdditionalProperty(ledgerObject, property);
+          this.addAdditionalProperty(ledgerObject, property, entryType);
         }
       }
 
-      if("nftokenpage" === ledgerObject.LedgerEntryType.toLowerCase() && !ledgerObject["NFTokens"]) {
-        this.increaseCountForProperty(ledgerObject, "nftoken_page_sizes","0", 1);
+      if(entryType.isNFTokenPage && !ledgerObject["NFTokens"]) {
+        this.increaseCountForProperty(entryType, "nftoken_page_sizes","0", 1);
       }
 
-      if("directorynode" === ledgerObject.LedgerEntryType.toLowerCase() && !ledgerObject["Indexes"]) {
+      if(entryType.isDirectoryNode && !ledgerObject["Indexes"]) {
 
         if(ledgerObject["Owner"])
-          this.increaseCountForProperty(ledgerObject, "owner_page_sizes", "0", 1);
+          this.increaseCountForProperty(entryType, "owner_page_sizes", "0", 1);
         else if (ledgerObject["NFTokenID"])
-          this.increaseCountForProperty(ledgerObject, "nft_offer_page_sizes", "0", 1);
+          this.increaseCountForProperty(entryType, "nft_offer_page_sizes", "0", 1);
         else
-          this.increaseCountForProperty(ledgerObject, "offer_page_sizes", "0", 1);
+          this.increaseCountForProperty(entryType, "offer_page_sizes", "0", 1);
       }
 
-      if("ledgerhashes" === ledgerObject.LedgerEntryType.toLowerCase() && !ledgerObject["Hashes"]) {
-        this.increaseCountForProperty(ledgerObject, "ledger_hashes_array_sizes", "0", 1);
+      if(entryType.isLedgerHashes && !ledgerObject["Hashes"]) {
+        this.increaseCountForProperty(entryType, "ledger_hashes_array_sizes", "0", 1);
       }
 
-      if("signerlist" === ledgerObject.LedgerEntryType.toLowerCase() && !ledgerObject["SignerEntries"]) {
-        this.increaseCountForProperty(ledgerObject, "signer_list_sizes", "0", 1);
+      if(entryType.isSignerList && !ledgerObject["SignerEntries"]) {
+        this.increaseCountForProperty(entryType, "signer_list_sizes", "0", 1);
       }
 
-      if("escrow" === ledgerObject.LedgerEntryType.toLowerCase()) {
+      if(entryType.isEscrow) {
         this.escrows.push(ledgerObject)
       }
 
-      if("offer" === ledgerObject.LedgerEntryType.toLowerCase()) {
+      if(entryType.isOffer) {
         this.offers.push(ledgerObject)
       }
 
       //amm logic
-      if("ripplestate" === ledgerObject.LedgerEntryType.toLowerCase()) {
+      if(entryType.isRippleState) {
         let trustline:RippleState = ledgerObject as RippleState;
         if(this.isAmmTrustline(trustline.Flags)) {
           const ammAccount = this.getAmmAccountFromTrustline(trustline);
@@ -167,7 +221,7 @@ export class LedgerData {
         this.collectFrozenTrustline(trustline);
       }
 
-      if("accountroot" === ledgerObject.LedgerEntryType.toLowerCase()) {
+      if(entryType.isAccountRoot) {
         let accRoot:AccountRoot = ledgerObject as AccountRoot;
 
         if(accRoot.AMMID || this.ammAMMs.has(accRoot.Account)) {
@@ -179,248 +233,359 @@ export class LedgerData {
         }
       }
 
-      if("amm" === ledgerObject.LedgerEntryType.toLowerCase()) {
+      if(entryType.isAmm) {
         let amm:AMM = ledgerObject as AMM;
         this.ammAMMs.set(amm.Account, amm);
       }
     }
 
-    addAdditionalProperty(ledgerObject: any, property: string) {
-      if(ledgerObject[property]) {
-        this.increaseCountForProperty(ledgerObject, "property_count", property, 1);
+    addAdditionalProperty(ledgerObject: any, property: string, entryType: EntryTypeData) {
+      let value:any = ledgerObject[property];
 
-        //special handling for some properties:
-        if(this.uniqueAccountProperties.includes(property) && ledgerObject[property].length > 0) { //make sure property is set
-          let account = ledgerObject[property];
+      if(!value)
+        return;
 
-          if(!this.uniqueAccounts.has(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase())) {
-            this.uniqueAccounts.set(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase(), new LargeMap());
+      //count the property
+      if(!entryType.propertyCount) {
+        if(!entryType.statistics["property_count"])
+          entryType.statistics["property_count"] = {};
+
+        entryType.propertyCount = entryType.statistics["property_count"];
+      }
+
+      if(entryType.propertyCount[property])
+        entryType.propertyCount[property] += 1;
+      else
+        entryType.propertyCount[property] = 1;
+
+      //special handling for some properties:
+      switch(property) {
+        case "Account":
+        case "Destination":
+        case "Owner":
+        case "Authorize":
+        case "NFTokenMinter":
+        case "RegularKey": {
+          if(value.length > 0) { //make sure property is set
+            if(entryType.isAccountRoot && "Account" === property) {
+              //every account has exactly one AccountRoot. No need to remember millions of accounts just to count them
+              this.increaseCountForProperty(entryType, "special_data", "UniqueAccount", 1);
+            } else if(this.isNewUniqueAccount(entryType, property, value)) {
+              this.increaseCountForProperty(entryType, "special_data", "Unique"+property, 1);
+            }
           }
 
-          if(!this.uniqueAccounts.get(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase()).has(account)) {
-            this.uniqueAccounts.get(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase()).set(account,1);
-            this.increaseCountForProperty(ledgerObject, "special_data", "Unique"+property, 1);
-          }
+          break;
         }
 
-        if("HighLimit" === property || "LowLimit" === property) {
-          let account = ledgerObject[property].issuer;
-
-          if(!this.uniqueAccounts.has(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts")) {
-            this.uniqueAccounts.set(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts", new LargeMap());
+        case "HighLimit":
+        case "LowLimit": {
+          //the accounts of both properties are counted together
+          if(this.isNewUniqueAccount(entryType, "accounts", value.issuer)) {
+            this.increaseCountForProperty(entryType, "special_data", "UniqueAccount", 1);
           }
 
-          if(!this.uniqueAccounts.get(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts").has(account)) {
-            this.uniqueAccounts.get(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts").set(account,1);
-            this.increaseCountForProperty(ledgerObject, "special_data", "UniqueAccount", 1);
-          }
+          break;
         }
 
-        if("Balance" === property) {
-          if((ledgerObject[property].value && ledgerObject[property].value != "0") || (!ledgerObject[property].value && ledgerObject[property] != "0")) {
-            this.increaseCountForProperty(ledgerObject, "special_data", "BalanceNotZero", 1);
+        case "Balance": {
+          if((value.value && value.value != "0") || (!value.value && value != "0")) {
+            this.increaseCountForProperty(entryType, "special_data", "BalanceNotZero", 1);
           }
+
+          if(!value.value && !value.issuer) {
+            //count total amount of XRP
+            this.addXrpTotal(entryType, "BalanceValueTotal", value);
+          }
+
+          break;
         }
 
-        if("OwnerCount" === property) {
+        case "OwnerCount": {
           //count not owner count!
-          this.increaseCountForProperty(ledgerObject, "special_data", "OwnerCountTotal", ledgerObject[property]);
+          this.increaseCountForProperty(entryType, "special_data", "OwnerCountTotal", value);
+          break;
         }
 
-        if("Amount" === property && !ledgerObject[property].value && !ledgerObject[property].issuer) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "AmountValueTotal", Number(ledgerObject[property]));
+        case "Amount": {
+          if(!value.value && !value.issuer) {
+            //count total amount of XRP
+            this.addXrpTotal(entryType, "AmountValueTotal", value);
+          }
+
+          break;
         }
 
-        if("Balance" === property && !ledgerObject[property].value && !ledgerObject[property].issuer) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "BalanceValueTotal", Number(ledgerObject[property]));
+        case "SendMax": {
+          if(!value.value && !value.issuer) {
+            //count total amount of XRP
+            this.addXrpTotal(entryType, "SendMaxValueTotal", value);
+          }
+
+          break;
         }
 
-        if("SendMax" === property && !ledgerObject[property].value && !ledgerObject[property].issuer) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "SendMaxValueTotal", Number(ledgerObject[property]));
+        case "TakerGets":
+        case "TakerPays": {
+          if(!value.value && !value.issuer) {
+            //count total amount of XRP
+            this.addXrpTotal(entryType, "XrpTotal", value);
+          }
+
+          break;
         }
 
-        if("TakerGets" === property && !ledgerObject[property].value && !ledgerObject[property].issuer) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "XrpTotal", Number(ledgerObject[property]));
-        }
-
-        if("TakerPays" === property && !ledgerObject[property].value && !ledgerObject[property].issuer) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "XrpTotal", Number(ledgerObject[property]));
-        }
-
-        if("NFTokens" === property) {
+        case "NFTokens": {
           //count not owner count!
-          this.increaseCountForProperty(ledgerObject, "special_data", "NftTotal", ledgerObject[property].length);
+          this.increaseCountForProperty(entryType, "special_data", "NftTotal", value.length);
 
-          this.increaseCountForProperty(ledgerObject, "nftoken_page_sizes", ledgerObject[property].length+"", 1);
+          this.increaseCountForProperty(entryType, "nftoken_page_sizes", value.length+"", 1);
+          break;
         }
 
-        if("MintedNFTokens" === property) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "TotalMintedNFTs", Number(ledgerObject[property]));
+        case "MintedNFTokens": {
+          this.increaseCountForProperty(entryType, "special_data", "TotalMintedNFTs", Number(value));
+          break;
         }
 
-        if("BurnedNFTokens" === property) {
-          //count total amount of XRP
-          this.increaseCountForProperty(ledgerObject, "special_data", "TotalBurnedNFTs", Number(ledgerObject[property]));
+        case "BurnedNFTokens": {
+          this.increaseCountForProperty(entryType, "special_data", "TotalBurnedNFTs", Number(value));
+          break;
         }
 
-        if("Indexes" === property) {
-
-          if("directorynode" === ledgerObject.LedgerEntryType.toLowerCase()) {
+        case "Indexes": {
+          if(entryType.isDirectoryNode) {
             if(ledgerObject["Owner"]) {
-              this.increaseCountForProperty(ledgerObject, "owner_page_sizes", ledgerObject[property].length+"", 1);
+              this.increaseCountForProperty(entryType, "owner_page_sizes", value.length+"", 1);
             } else if(ledgerObject["NFTokenID"]) {
-              this.increaseCountForProperty(ledgerObject, "nft_offer_page_sizes", ledgerObject[property].length+"", 1);
+              this.increaseCountForProperty(entryType, "nft_offer_page_sizes", value.length+"", 1);
             } else {
-              this.increaseCountForProperty(ledgerObject, "offer_page_sizes", ledgerObject[property].length+"", 1);
+              this.increaseCountForProperty(entryType, "offer_page_sizes", value.length+"", 1);
             }
           } else {
-            this.increaseCountForProperty(ledgerObject, "page_sizes", ledgerObject[property].length+"", 1);
+            this.increaseCountForProperty(entryType, "page_sizes", value.length+"", 1);
           }
+
+          break;
         }
 
-        if("Hashes" === property) {
+        case "Hashes": {
           //count not owner count!
-          this.increaseCountForProperty(ledgerObject, "special_data", "LedgerHashesTotal", ledgerObject[property].length);
+          this.increaseCountForProperty(entryType, "special_data", "LedgerHashesTotal", value.length);
 
-          this.increaseCountForProperty(ledgerObject, "ledger_hashes_array_sizes", ledgerObject[property].length+"", 1);
+          this.increaseCountForProperty(entryType, "ledger_hashes_array_sizes", value.length+"", 1);
+          break;
         }
 
-        if("SignerEntries" === property) {
+        case "SignerEntries": {
           //count not owner count!
-          this.increaseCountForProperty(ledgerObject, "special_data", "SignerListEntryTotals", ledgerObject[property].length);
+          this.increaseCountForProperty(entryType, "special_data", "SignerListEntryTotals", value.length);
 
-          this.increaseCountForProperty(ledgerObject, "signer_list_sizes", ledgerObject[property].length+"", 1);
+          this.increaseCountForProperty(entryType, "signer_list_sizes", value.length+"", 1);
+          break;
         }
 
-        if("Flags" === property && ledgerObject[property]) {
-
-          if("accountroot" === ledgerObject.LedgerEntryType.toLowerCase()) {
-            //Account Root Flags
-            if(this.isDefaultRippleEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDefaultRipple", 1);
-
-            if(this.isDepositAuthEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDepositAuth", 1);
-
-            if(this.isMasterKeyDisabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisableMaster", 1);
-
-            if(this.isDisallowXRPEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowXRP", 1);
-
-            if(this.isGlobalFreezeEnabled(ledgerObject[property])) {
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfGlobalFreeze", 1);
-              this.frozenAccounts.push(ledgerObject.Account);
-            }
-
-            if(this.isNoFreezeEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfNoFreeze", 1);
-
-            if(this.isPasswordSpentEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfPasswordSpent", 1);
-
-            if(this.isRequireAuthEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfRequireAuth", 1);
-
-            if(this.isRequireDestinationTagEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfRequireDestTag", 1);
-
-            if(this.isAllowTrustLineClawbackEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfAllowTrustLineClawback", 1);
-
-            if(this.isAllowTrustLineLockingEnabled(ledgerObject[property])) {
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfAllowTrustLineLocking", 1);
-              this.tokenEscrowEnabled.push(ledgerObject.Account);
-            }
-
-            if(this.isDisallowIncomingCheckEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingCheck", 1);
-
-            if(this.isDisallowIncomingNFTokenOfferEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingNFTokenOffer", 1);
-
-            if(this.isDisallowIncomingPayChanEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingPayChan", 1);
-
-            if(this.isDisallowIncomingTrustlineEnabled(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfDisallowIncomingTrustline", 1);
-          }
-
-          if("offer" === ledgerObject.LedgerEntryType.toLowerCase()) {
-            
-            //Offer Flags
-            if(this.isOfferFlagPassive(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfPassive", 1);
-
-            if(this.isOfferFlagSell(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfSell", 1);
-          }
-
-          if("signerlist" === ledgerObject.LedgerEntryType.toLowerCase()) {
-
-            //Signer List Flags
-            if(this.isSignerListFlagOneOwnerCount(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfOneOwnerCount", 1);
-          }
-
-          if("ripplestate" === ledgerObject.LedgerEntryType.toLowerCase()) {
-
-            if(this.isRippleStateFlagLowReserve(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfLowReserve", 1);
-            
-            if(this.isRippleStateFlagHighReserve(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfHighReserve", 1);
-
-            if(this.isRippleStateFlagLowAuth(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfLowAuth", 1);
-
-            if(this.isRippleStateFlagHighAuth(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfHighAuth", 1);
-
-            if(this.isRippleStateFlagLowNoRipple(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfLowNoRipple", 1);
-
-            if(this.isRippleStateFlagHighNoRipple(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfHighNoRipple", 1);
-
-            if(this.isRippleStateFlagLowFreeze(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfLowFreeze", 1);
-
-            if(this.isRippleStateFlagHighFreeze(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfHighFreeze", 1);
-
-            if(this.isRippleStateFlagLowDeepFreeze(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfLowDeepFreeze", 1);
-
-            if(this.isRippleStateFlagHighDeepFreeze(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfHighDeepFreeze", 1);
-          }
-
-          if("nftokenoffer" === ledgerObject.LedgerEntryType.toLowerCase()) {
-
-            if(this.isNFTokenOfferFlagSell(ledgerObject[property]))
-              this.increaseCountForProperty(ledgerObject, "flags", "lsfSellNFToken", 1);
-          }
+        case "Flags": {
+          this.addFlags(ledgerObject, value, entryType);
+          break;
         }
       }
     }
 
-    increaseCountForProperty(ledgerObject: any, storageType:string, property: string, increaseBy: number) {
+    addFlags(ledgerObject: any, flags: number, entryType: EntryTypeData) {
+      if(entryType.isAccountRoot) {
+        //Account Root Flags
+        if(this.isDefaultRippleEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDefaultRipple", 1);
+
+        if(this.isDepositAuthEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDepositAuth", 1);
+
+        if(this.isMasterKeyDisabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDisableMaster", 1);
+
+        if(this.isDisallowXRPEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDisallowXRP", 1);
+
+        if(this.isGlobalFreezeEnabled(flags)) {
+          this.increaseCountForProperty(entryType, "flags", "lsfGlobalFreeze", 1);
+          this.frozenAccounts.push(ledgerObject.Account);
+        }
+
+        if(this.isNoFreezeEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfNoFreeze", 1);
+
+        if(this.isPasswordSpentEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfPasswordSpent", 1);
+
+        if(this.isRequireAuthEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfRequireAuth", 1);
+
+        if(this.isRequireDestinationTagEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfRequireDestTag", 1);
+
+        if(this.isAllowTrustLineClawbackEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfAllowTrustLineClawback", 1);
+
+        if(this.isAllowTrustLineLockingEnabled(flags)) {
+          this.increaseCountForProperty(entryType, "flags", "lsfAllowTrustLineLocking", 1);
+          this.tokenEscrowEnabled.push(ledgerObject.Account);
+        }
+
+        if(this.isDisallowIncomingCheckEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDisallowIncomingCheck", 1);
+
+        if(this.isDisallowIncomingNFTokenOfferEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDisallowIncomingNFTokenOffer", 1);
+
+        if(this.isDisallowIncomingPayChanEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDisallowIncomingPayChan", 1);
+
+        if(this.isDisallowIncomingTrustlineEnabled(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfDisallowIncomingTrustline", 1);
+      }
+
+      if(entryType.isOffer) {
+
+        //Offer Flags
+        if(this.isOfferFlagPassive(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfPassive", 1);
+
+        if(this.isOfferFlagSell(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfSell", 1);
+      }
+
+      if(entryType.isSignerList) {
+
+        //Signer List Flags
+        if(this.isSignerListFlagOneOwnerCount(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfOneOwnerCount", 1);
+      }
+
+      if(entryType.isRippleState) {
+
+        if(this.isRippleStateFlagLowReserve(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfLowReserve", 1);
+
+        if(this.isRippleStateFlagHighReserve(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfHighReserve", 1);
+
+        if(this.isRippleStateFlagLowAuth(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfLowAuth", 1);
+
+        if(this.isRippleStateFlagHighAuth(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfHighAuth", 1);
+
+        if(this.isRippleStateFlagLowNoRipple(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfLowNoRipple", 1);
+
+        if(this.isRippleStateFlagHighNoRipple(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfHighNoRipple", 1);
+
+        if(this.isRippleStateFlagLowFreeze(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfLowFreeze", 1);
+
+        if(this.isRippleStateFlagHighFreeze(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfHighFreeze", 1);
+
+        if(this.isRippleStateFlagLowDeepFreeze(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfLowDeepFreeze", 1);
+
+        if(this.isRippleStateFlagHighDeepFreeze(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfHighDeepFreeze", 1);
+      }
+
+      if(entryType.isNFTokenOffer) {
+
+        if(this.isNFTokenOfferFlagSell(flags))
+          this.increaseCountForProperty(entryType, "flags", "lsfSellNFToken", 1);
+      }
+    }
+
+    //returns true if the account was not seen before in this group (a property, or "accounts" for both sides of a trustline)
+    private isNewUniqueAccount(entryType: EntryTypeData, group: string, account: string): boolean {
+      //one entry per account, so the maps can grow above the size limit of a single Map
+      let knownAccounts:LargeMap<string,number> = entryType.uniqueAccounts.get(group);
+
+      if(!knownAccounts) {
+        knownAccounts = new LargeMap();
+        entryType.uniqueAccounts.set(group, knownAccounts);
+      }
+
+      if(knownAccounts.has(account))
+        return false;
+
+      knownAccounts.set(account, 1);
+
+      return true;
+    }
+
+    /**
+     * Adds an XRP amount (in drops) to a sum of "special_data".
+     * The sum of all balances is above 2^53 drops (~9 billion XRP). A normal number is not exact anymore above that,
+     * so the amounts are also added as BigInt. The exact sum replaces the normal number at the end of the scan (applyExactTotals).
+     */
+    private addXrpTotal(entryType: EntryTypeData, property: string, value: any) {
+      this.increaseCountForProperty(entryType, "special_data", property, Number(value));
+
+      let isWholeNumber = typeof value === 'string' ? /^-?[0-9]+$/.test(value) : (typeof value === 'number' && Number.isSafeInteger(value));
+
+      if(isWholeNumber) {
+        let total:bigint = entryType.exactTotals.get(property);
+        entryType.exactTotals.set(property, total === undefined ? BigInt(value) : total + BigInt(value));
+      } else {
+        //not a whole number of drops. This sum can not be counted exactly
+        entryType.inexactTotals.add(property);
+      }
+    }
+
+    /**
+     * Writes the exact XRP sums into the ledger data. Has to be called once, after the last object was added.
+     * (as a number in JSON, the exact sum is rounded to the closest possible value. The normal sum is off by much more)
+     */
+    public applyExactTotals(): void {
+      this.entryTypes.forEach(entryType => {
+        entryType.exactTotals.forEach((total, property) => {
+          if(!entryType.inexactTotals.has(property) && entryType.statistics["special_data"]) {
+            entryType.statistics["special_data"][property] = Number(total);
+          }
+        });
+      });
+    }
+
+    /**
+     * Exact value of an XRP sum of "special_data" in drops, for example ("accountroot", "BalanceValueTotal").
+     * null if the sum can not be given exactly.
+     */
+    public getExactTotal(entryTypeName: string, property: string): bigint {
+      let result:bigint = BigInt(0);
+
+      for(let entryType of this.entryTypes.values()) {
+        if(entryType.name === entryTypeName) {
+          if(entryType.inexactTotals.has(property))
+            return null;
+
+          result = result + (entryType.exactTotals.get(property) || BigInt(0));
+        }
+      }
+
+      return result;
+    }
+
+    increaseCountForProperty(entryType: EntryTypeData, storageType:string, property: string, increaseBy: number) {
+      let storage:any = entryType.statistics[storageType];
+
       //create storage type if not set yet
-      if(!this.getLedgerData()[ledgerObject.LedgerEntryType.toLowerCase()][storageType])
-        this.getLedgerData()[ledgerObject.LedgerEntryType.toLowerCase()][storageType] = {}
+      if(!storage) {
+        storage = {};
+        entryType.statistics[storageType] = storage;
+      }
 
       //add property to storage and set a value
-      if(this.getLedgerData()[ledgerObject.LedgerEntryType.toLowerCase()][storageType][property])
-        this.getLedgerData()[ledgerObject.LedgerEntryType.toLowerCase()][storageType][property] = this.getLedgerData()[ledgerObject.LedgerEntryType.toLowerCase()][storageType][property] + increaseBy;
+      if(storage[property])
+        storage[property] = storage[property] + increaseBy;
       else
-        this.getLedgerData()[ledgerObject.LedgerEntryType.toLowerCase()][storageType][property] = increaseBy;
+        storage[property] = increaseBy;
     }
 
     public getLedgerData() {
@@ -469,266 +634,243 @@ export class LedgerData {
       this.tokenEscrowEnabled = [];
       this.frozenAccounts = [];
       this.frozenTrustlines = [];
-      this.uniqueAccounts = new Map();
+      this.entryTypes = new Map();
       this.scannedObjects = 0;
       this.objectsScanned = {};
       this.objectsScannedAbove16 = {};
     }
 
-    //write to a temp file first, then rename. So a reader never sees a missing or half written file
-    private writeFileAtomic(fileName:string, content:string): void {
-      fs.writeFileSync(DATA_PATH+fileName+"_new.js", content);
-      fs.renameSync(DATA_PATH+fileName+"_new.js", DATA_PATH+fileName+".js");
-    }
-
+    /**
+     * Writes all files of the ledger data under a temporary name. They replace the old files when all files of the scan are published.
+     * An error is not caught here: the scan must not be published when one of its files can not be written.
+     */
     public async saveLedgerDataToFS(): Promise<void> {
-      try {
-        if(this.ledgerData) {
+      if(this.ledgerData) {
 
-          let ledger_data:any = {
-            ledger_index: this.getCurrentLedgerIndex(),
-            ledger_hash: this.getCurrentLedgerHash(),
-            ledger_close: this.getCurrentLedgerCloseTime(),
-            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-            ledger_data: this.ledgerData
-          };
-
-          this.writeFileAtomic("ledgerData", JSON.stringify(ledger_data));
-
-          console.log("saved ledger data to file system");
-        } else {
-          console.log("ledger data is empty! Nothing saved");
-        }
-      } catch(err) {
-        console.log(err);
-      }
-
-      try {
-        let escrowsToSave:string = JSON.stringify({
+        let ledger_data:any = {
           ledger_index: this.getCurrentLedgerIndex(),
           ledger_hash: this.getCurrentLedgerHash(),
           ledger_close: this.getCurrentLedgerCloseTime(),
           ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-          escrows: this.escrows
-        });
-        if(escrowsToSave && escrowsToSave.length > 0) {
+          ledger_data: this.ledgerData
+        };
 
-            this.writeFileAtomic("escrows", escrowsToSave);
+        stageFile("ledgerData", JSON.stringify(ledger_data));
 
-            console.log("saved escrows to file system");
-        } else {
-          console.log("escrows empty! Nothing saved");
-        }
-      } catch(err) {
-        console.log(err);
+        console.log("saved ledger data to file system");
+      } else {
+        console.log("ledger data is empty! Nothing saved");
       }
 
-      try {
-        if(this.offers && this.offers.length > 0) {
+      //escrows, offers and frozen trustlines are long lists. They are written entry by entry, because node.js can not create the complete text when it gets too large
+      stageJsonArrayFile("escrows", {
+        ledger_index: this.getCurrentLedgerIndex(),
+        ledger_hash: this.getCurrentLedgerHash(),
+        ledger_close: this.getCurrentLedgerCloseTime(),
+        ledger_close_ms: this.getCurrentLedgerCloseTimeMs()
+      }, "escrows", this.escrows);
 
-          let offer_data:any = {
-            ledger_index: this.getCurrentLedgerIndex(),
-            ledger_hash: this.getCurrentLedgerHash(),
-            ledger_close: this.getCurrentLedgerCloseTime(),
-            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-            offers: this.offers
-          };
+      console.log("saved escrows to file system");
 
-            this.writeFileAtomic("offers", JSON.stringify(offer_data));
+      if(this.offers && this.offers.length > 0) {
 
-            console.log(this.offers.length + " offers saved to file system");
-        } else {
-          console.log("offers empty! Nothing saved");
-        }
-      } catch(err) {
-        console.log(err);
+        stageJsonArrayFile("offers", {
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs()
+        }, "offers", this.offers);
+
+        console.log(this.offers.length + " offers saved to file system");
+      } else {
+        console.log("offers empty! Nothing saved");
       }
 
       //collect AMM pool data and save to FS
-      try {
-        this.ammPools = [];
-        let ammAccounts = Array.from(this.ammAMMs.keys());
-        let skippedMissingAccountRoot = 0;
-        let skippedMissingTrustlines = 0;
+      this.collectAmmPools();
 
-        for(let i = 0; i < ammAccounts.length; i++) {
-          let ammAccount = ammAccounts[i];
-          let ammObject:AMM = this.ammAMMs.get(ammAccount);
-          let accRoot:AccountRoot = this.getAccountRootForAmm(ammAccount);
-          let trustlines:RippleState[] = this.ammTrustlines.get(ammAccount);
+      if(this.ammPools && this.ammPools.length > 0) {
 
-          let newAmmPool:AMMPool = {
-            Account: ammAccount,
-            Flags: ammObject.Flags,
-            TradingFee: ammObject.TradingFee ?? 0,
-            Asset: "",
-            Asset2: ""
-          };
+        let amm_data:any = {
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+          amm_pools: this.ammPools
+        };
 
-          if(!accRoot || accRoot.Balance === undefined || accRoot.Balance === null) {
-            skippedMissingAccountRoot++;
-            continue;
-          }
+        stageFile("amm_pools", JSON.stringify(amm_data));
 
-          //determine assets
-          if(!ammObject.Asset.issuer ) {
-            //NO NEED TO DEDUCT RESERVES! an AMM pool can be drained completely
-            newAmmPool.Asset = accRoot.Balance
-          }
-          
-          if(!ammObject.Asset2.issuer ) {
-            //NO NEED TO DEDUCT RESERVES! an AMM pool can be drained completely
-            newAmmPool.Asset2 = accRoot.Balance;
-          }
+        console.log(this.ammPools.length + " AMM pools saved to file system");
+      } else {
+        console.log("AMM pools empty! Nothing saved");
+      }
 
-          //find trustline for asset
-          if(trustlines) {
-            for(let j = 0; j < trustlines.length; j++) {
-              let trustline = trustlines[j];
-              if(trustline && trustline.Balance) {
-                let balanceValue = Number(trustline.Balance.value);
+      if(this.transferRate && this.transferRate.size > 0) {
 
-                let newAsset:IOU = {
-                  currency: trustline.Balance.currency,
-                  issuer: "",
-                  value: ""
-                }
+        let rateArray:{account:string, rate:number}[] = [];
 
-                //keep the exact value string from the ledger. A number can not hold all 16 digits
-                if(balanceValue > 0) {
-                    newAsset.issuer = trustline.HighLimit.issuer;
-                    newAsset.value = trustline.Balance.value;
-                } else if (balanceValue < 0) {
-                  newAsset.issuer = trustline.LowLimit.issuer;
-                  newAsset.value = trustline.Balance.value.startsWith("-") ? trustline.Balance.value.substring(1) : trustline.Balance.value;
-                } else {
-                  //trustline has 0 balance
-                  newAsset.issuer = trustline.HighLimit.issuer === ammAccount ? trustline.LowLimit.issuer : trustline.HighLimit.issuer;
-                  newAsset.value = "0";
-                }
+        for(let [account, rate] of this.transferRate) {
+          rateArray.push({account: account, rate: rate});
+        }
 
-                //add new asset to pool
-                if(ammObject.Asset.currency === newAsset.currency && ammObject.Asset.issuer === newAsset.issuer) {
-                  newAmmPool.Asset = newAsset;
-                } else if (ammObject.Asset2.currency === newAsset.currency && ammObject.Asset2.issuer === newAsset.issuer) {
-                  newAmmPool.Asset2 = newAsset;
-                }
+        let transfer_rate:any = {
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+          transfer_rate: rateArray
+        };
+
+        stageFile("transfer_rate", JSON.stringify(transfer_rate));
+
+        console.log(rateArray.length + " transfer rates saved to file system");
+      } else {
+        console.log("transfer rates empty! Nothing saved");
+      }
+
+      if(this.tokenEscrowEnabled && this.tokenEscrowEnabled.length > 0) {
+
+        let tokenEscrow:any = {
+          ledger_index: this.getCurrentLedgerIndex(),
+          ledger_hash: this.getCurrentLedgerHash(),
+          ledger_close: this.getCurrentLedgerCloseTime(),
+          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+          token_escrow_enabled: this.tokenEscrowEnabled
+        };
+
+        stageFile("token_escrow", JSON.stringify(tokenEscrow));
+
+        console.log(this.tokenEscrowEnabled.length + " token_escrow_enabled accounts saved to file system");
+      } else {
+        console.log("token escrow enabled empty! Nothing saved");
+      }
+
+      let frozenAccountsData:any = {
+        ledger_index: this.getCurrentLedgerIndex(),
+        ledger_hash: this.getCurrentLedgerHash(),
+        ledger_close: this.getCurrentLedgerCloseTime(),
+        ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+        frozen_accounts: this.frozenAccounts
+      };
+
+      stageFile("frozen_accounts", JSON.stringify(frozenAccountsData));
+
+      console.log(this.frozenAccounts.length + " globally frozen accounts saved to file system");
+
+      stageJsonArrayFile("frozen_trustlines", {
+        ledger_index: this.getCurrentLedgerIndex(),
+        ledger_hash: this.getCurrentLedgerHash(),
+        ledger_close: this.getCurrentLedgerCloseTime(),
+        ledger_close_ms: this.getCurrentLedgerCloseTimeMs()
+      }, "frozen_trustlines", this.frozenTrustlines);
+
+      console.log(this.frozenTrustlines.length + " frozen trustlines saved to file system");
+    }
+
+    private collectAmmPools(): void {
+      this.ammPools = [];
+      let ammAccounts = Array.from(this.ammAMMs.keys());
+      let skippedMissingAccountRoot = 0;
+      let skippedMissingTrustlines = 0;
+      let skippedUnknownAsset = 0;
+
+      for(let i = 0; i < ammAccounts.length; i++) {
+        let ammAccount = ammAccounts[i];
+        let ammObject:AMM = this.ammAMMs.get(ammAccount);
+        let accRoot:AccountRoot|AccountSummary = this.getAccountRootForAmm(ammAccount);
+        let trustlines:RippleState[] = this.ammTrustlines.get(ammAccount);
+
+        let newAmmPool:AMMPool = {
+          Account: ammAccount,
+          Flags: ammObject.Flags,
+          TradingFee: ammObject.TradingFee ?? 0,
+          Asset: "",
+          Asset2: ""
+        };
+
+        if(!accRoot || accRoot.Balance === undefined || accRoot.Balance === null) {
+          skippedMissingAccountRoot++;
+          continue;
+        }
+
+        //only XRP and issued currencies (trustlines) are known here. An asset without issuer is not automatically XRP!
+        if(!this.isXrpOrIssuedCurrency(ammObject.Asset) || !this.isXrpOrIssuedCurrency(ammObject.Asset2)) {
+          skippedUnknownAsset++;
+          continue;
+        }
+
+        //determine assets
+        if(!ammObject.Asset.issuer ) {
+          //NO NEED TO DEDUCT RESERVES! an AMM pool can be drained completely
+          newAmmPool.Asset = accRoot.Balance
+        }
+
+        if(!ammObject.Asset2.issuer ) {
+          //NO NEED TO DEDUCT RESERVES! an AMM pool can be drained completely
+          newAmmPool.Asset2 = accRoot.Balance;
+        }
+
+        //find trustline for asset
+        if(trustlines) {
+          for(let j = 0; j < trustlines.length; j++) {
+            let trustline = trustlines[j];
+            if(trustline && trustline.Balance) {
+              let balanceValue = Number(trustline.Balance.value);
+
+              let newAsset:IOU = {
+                currency: trustline.Balance.currency,
+                issuer: "",
+                value: ""
+              }
+
+              //keep the exact value string from the ledger. A number can not hold all 16 digits
+              if(balanceValue > 0) {
+                  newAsset.issuer = trustline.HighLimit.issuer;
+                  newAsset.value = trustline.Balance.value;
+              } else if (balanceValue < 0) {
+                newAsset.issuer = trustline.LowLimit.issuer;
+                newAsset.value = trustline.Balance.value.startsWith("-") ? trustline.Balance.value.substring(1) : trustline.Balance.value;
+              } else {
+                //trustline has 0 balance
+                newAsset.issuer = trustline.HighLimit.issuer === ammAccount ? trustline.LowLimit.issuer : trustline.HighLimit.issuer;
+                newAsset.value = "0";
+              }
+
+              //add new asset to pool
+              if(ammObject.Asset.currency === newAsset.currency && ammObject.Asset.issuer === newAsset.issuer) {
+                newAmmPool.Asset = newAsset;
+              } else if (ammObject.Asset2.currency === newAsset.currency && ammObject.Asset2.issuer === newAsset.issuer) {
+                newAmmPool.Asset2 = newAsset;
               }
             }
-          } else {
-            skippedMissingTrustlines++;
           }
-
-          this.ammPools.push(newAmmPool);
-        }
-
-        if(skippedMissingAccountRoot > 0) {
-          console.log(skippedMissingAccountRoot + " AMM pools skipped (account root not found)");
-        }
-
-        if(skippedMissingTrustlines > 0) {
-          console.log(skippedMissingTrustlines + " AMM pools missing trustline data");
-        }
-
-        if(this.ammPools && this.ammPools.length > 0) {
-
-          let amm_data:any = {
-            ledger_index: this.getCurrentLedgerIndex(),
-            ledger_hash: this.getCurrentLedgerHash(),
-            ledger_close: this.getCurrentLedgerCloseTime(),
-            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-            amm_pools: this.ammPools
-          };
-
-            this.writeFileAtomic("amm_pools", JSON.stringify(amm_data));
-
-            console.log(this.ammPools.length + " AMM pools saved to file system");
         } else {
-          console.log("AMM pools empty! Nothing saved");
+          skippedMissingTrustlines++;
         }
-      } catch(err) {
-        console.log(err);
+
+        this.ammPools.push(newAmmPool);
       }
 
-      try {
-        if(this.transferRate && this.transferRate.size > 0) {
-
-          let rateArray:{account:string, rate:number}[] = [];
-
-          for(let [account, rate] of this.transferRate) {
-            rateArray.push({account: account, rate: rate});
-          }
-
-          let transfer_rate:any = {
-            ledger_index: this.getCurrentLedgerIndex(),
-            ledger_hash: this.getCurrentLedgerHash(),
-            ledger_close: this.getCurrentLedgerCloseTime(),
-            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-            transfer_rate: rateArray
-          };
-
-          this.writeFileAtomic("transfer_rate", JSON.stringify(transfer_rate));
-
-          console.log(rateArray.length + " transfer rates saved to file system");
-        } else {
-          console.log("transfer rates empty! Nothing saved");
-        }
-      } catch(err) {
-        console.log(err);
+      if(skippedMissingAccountRoot > 0) {
+        console.log(skippedMissingAccountRoot + " AMM pools skipped (account root not found)");
       }
 
-      try {
-        if(this.tokenEscrowEnabled && this.tokenEscrowEnabled.length > 0) {
-
-          let tokenEscrow:any = {
-            ledger_index: this.getCurrentLedgerIndex(),
-            ledger_hash: this.getCurrentLedgerHash(),
-            ledger_close: this.getCurrentLedgerCloseTime(),
-            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-            token_escrow_enabled: this.tokenEscrowEnabled
-          };
-
-          this.writeFileAtomic("token_escrow", JSON.stringify(tokenEscrow));
-
-          console.log(this.tokenEscrowEnabled.length + " token_escrow_enabled accounts saved to file system");
-        } else {
-          console.log("token escrow enabled empty! Nothing saved");
-        }
-      } catch(err) {
-        console.log(err);
+      if(skippedUnknownAsset > 0) {
+        console.log(skippedUnknownAsset + " AMM pools skipped (asset is not XRP and not an issued currency)");
       }
 
-      try {
-        let frozenAccountsData:any = {
-          ledger_index: this.getCurrentLedgerIndex(),
-          ledger_hash: this.getCurrentLedgerHash(),
-          ledger_close: this.getCurrentLedgerCloseTime(),
-          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-          frozen_accounts: this.frozenAccounts
-        };
-
-        this.writeFileAtomic("frozen_accounts", JSON.stringify(frozenAccountsData));
-
-        console.log(this.frozenAccounts.length + " globally frozen accounts saved to file system");
-      } catch(err) {
-        console.log(err);
+      if(skippedMissingTrustlines > 0) {
+        console.log(skippedMissingTrustlines + " AMM pools missing trustline data");
       }
+    }
 
-      try {
-        let frozenTrustlinesData:any = {
-          ledger_index: this.getCurrentLedgerIndex(),
-          ledger_hash: this.getCurrentLedgerHash(),
-          ledger_close: this.getCurrentLedgerCloseTime(),
-          ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-          frozen_trustlines: this.frozenTrustlines
-        };
+    //XRP is {currency: "XRP"}, an issued currency is {currency: "...", issuer: "r..."}
+    private isXrpOrIssuedCurrency(asset: any): asset is {currency: string, issuer?: string} {
+      if(!asset || typeof asset.currency !== 'string')
+        return false;
 
-        this.writeFileAtomic("frozen_trustlines", JSON.stringify(frozenTrustlinesData));
-
-        console.log(this.frozenTrustlines.length + " frozen trustlines saved to file system");
-      } catch(err) {
-        console.log(err);
-      }
+      return asset.issuer ? true : asset.currency === "XRP";
     }
 
   isAllowTrustLineClawbackEnabled(flags:number) {
@@ -869,8 +1011,8 @@ export class LedgerData {
     return "";
   }
 
-  getAccountRootForAmm(ammAccount: string): AccountRoot {
-    let accRoot = this.ammAccountRoots.get(ammAccount);
+  getAccountRootForAmm(ammAccount: string): AccountRoot|AccountSummary {
+    let accRoot:AccountRoot|AccountSummary = this.ammAccountRoots.get(ammAccount);
 
     if(!accRoot) {
       const { SupplyInfo } = require('./supplyInfo');
@@ -881,6 +1023,11 @@ export class LedgerData {
   }
 
   collectFrozenTrustline(trustline: RippleState): void {
+    //most trustlines have no freeze flag at all. Then there is nothing to resolve
+    if(!trustline.Flags || (trustline.Flags & this.FLAGS_ANY_FREEZE) === 0) {
+      return;
+    }
+
     const { issuer, holder } = this.resolveIssuerAndHolder(trustline);
     if(!issuer || !holder || !this.isHolderTrustlineFrozen(trustline, holder)) {
       return;

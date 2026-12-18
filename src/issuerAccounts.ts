@@ -1,9 +1,7 @@
-import * as fs from 'fs';
 import { AccountNames } from './accountNames';
 import { IssuerData } from "./util/types"
-import { LedgerScanner } from './ledgerScanner';
-import { DATA_PATH } from './util/config';
-import { AccountRoot, Offer } from 'xrpl/dist/npm/models/ledger';
+import { Offer } from 'xrpl/dist/npm/models/ledger';
+import { stageFile } from './util/fileStore';
 
 require("log-timestamp");
 
@@ -39,43 +37,23 @@ export class IssuerAccounts {
 
     public async resolveIssuerToken(ledgerState:any): Promise<void> {   
 
-      let rippleStates:any[] = ledgerState.filter(element => element.LedgerEntryType === 'RippleState');
+      //the offers of the page are counted after its trustlines (so the issuers keep their order in the saved file)
+      let offers:Offer[] = [];
 
-      for(let i = 0; i < rippleStates.length; i++) {
-        let amount:number = Number.parseFloat(rippleStates[i].Balance.value);
-        let currency:string = rippleStates[i].Balance.currency;
-        let issuer:string = null;
-        
-        if(amount > 0) {
-          issuer = rippleStates[i].HighLimit.issuer;
-        } else if(amount < 0) {
-          issuer = rippleStates[i].LowLimit.issuer
-        } else {
-          //balance is zero. check who has a limit set
-          if(Number.parseFloat(rippleStates[i].HighLimit.value) > 0 && Number.parseFloat(rippleStates[i].LowLimit.value) == 0)
-            issuer = rippleStates[i].LowLimit.issuer;
-          else if(Number.parseFloat(rippleStates[i].LowLimit.value) > 0 && Number.parseFloat(rippleStates[i].HighLimit.value) == 0)
-            issuer = rippleStates[i].HighLimit.issuer;
-          else 
-            issuer = null; //can not determine issuer!
-        }
+      for(let i = 0; i < ledgerState.length; i++) {
+        let ledgerObject:any = ledgerState[i];
+        let ledgerEntryType:string = ledgerObject.LedgerEntryType;
 
-        if(issuer != null && issuer != 'rhrFfvzZAytd8UHPH87UHMgHQ18nnLbpgN' && issuer != "rG9Fo4mgx5DEZp7zKUEchs3R3jSMbx3NhR" && issuer != "rfpzfcK67GNnptw9Z8P7cjx5B7zhu1zv1e") {  //remove gatehub issuer for SGB on their request and LCC fake issuer and old, unsued XPmarket token
-
-          amount = amount < 0 ? amount * -1 : amount;
-          let issuerKey = issuer + "_" + currency;
-  
-          if(amount >= 0) {
-
-            //console.log("issuer: " + issuer);
-            //console.log("balance: " + amount);
-  
-            await this.addIssuer(issuerKey, amount);
+        if(ledgerEntryType === 'RippleState') {
+          this.addTrustline(ledgerObject);
+        } else if(ledgerEntryType === 'Offer') {
+          offers.push(ledgerObject);
+        } else if(ledgerEntryType === 'AccountRoot') {
+          if(this.isAllowTrustLineLockingEnabled(ledgerObject.Flags)) {
+            this.escrowEnabledAccounts.add(ledgerObject.Account);
           }
         }
       }
-
-      let offers:Offer[] = ledgerState.filter(element => element.LedgerEntryType === 'Offer');
 
       for(let j = 0; j < offers.length; j++) {
         //check taker gets first
@@ -85,7 +63,7 @@ export class IssuerAccounts {
           let issuer:string = takerGets.issuer;
           let currency:string = takerGets.currency;
 
-          await this.increaseOfferCount(issuer+"_"+currency);
+          this.increaseOfferCount(issuer+"_"+currency);
         }
 
         let takerPays = offers[j].TakerPays
@@ -94,17 +72,41 @@ export class IssuerAccounts {
           let issuer:string = takerPays.issuer;
           let currency:string = takerPays.currency;
 
-          await this.increaseOfferCount(issuer+"_"+currency);
+          this.increaseOfferCount(issuer+"_"+currency);
         }
       }
+    }
 
-      let accountRoots:AccountRoot[] = ledgerState.filter(element => element.LedgerEntryType === 'AccountRoot');
+    private addTrustline(rippleState:any): void {
+      let amount:number = Number.parseFloat(rippleState.Balance.value);
+      let currency:string = rippleState.Balance.currency;
+      let issuer:string = null;
+      
+      if(amount > 0) {
+        issuer = rippleState.HighLimit.issuer;
+      } else if(amount < 0) {
+        issuer = rippleState.LowLimit.issuer
+      } else {
+        //balance is zero. check who has a limit set
+        if(Number.parseFloat(rippleState.HighLimit.value) > 0 && Number.parseFloat(rippleState.LowLimit.value) == 0)
+          issuer = rippleState.LowLimit.issuer;
+        else if(Number.parseFloat(rippleState.LowLimit.value) > 0 && Number.parseFloat(rippleState.HighLimit.value) == 0)
+          issuer = rippleState.HighLimit.issuer;
+        else 
+          issuer = null; //can not determine issuer!
+      }
 
-      for(let k = 0; k < accountRoots.length; k++) {
-        const accRoot = accountRoots[k];
+      if(issuer != null && issuer != 'rhrFfvzZAytd8UHPH87UHMgHQ18nnLbpgN' && issuer != "rG9Fo4mgx5DEZp7zKUEchs3R3jSMbx3NhR" && issuer != "rfpzfcK67GNnptw9Z8P7cjx5B7zhu1zv1e") {  //remove gatehub issuer for SGB on their request and LCC fake issuer and old, unsued XPmarket token
 
-        if(this.isAllowTrustLineLockingEnabled(accRoot.Flags)) {
-          this.escrowEnabledAccounts.add(accRoot.Account);
+        amount = amount < 0 ? amount * -1 : amount;
+        let issuerKey = issuer + "_" + currency;
+
+        if(amount >= 0) {
+
+          //console.log("issuer: " + issuer);
+          //console.log("balance: " + amount);
+
+          this.addIssuer(issuerKey, amount);
         }
       }
     }
@@ -113,55 +115,47 @@ export class IssuerAccounts {
       return flags && (flags & 1073741824) == 1073741824;
     }
     
-    private async addIssuer(issuer:string, amount:number): Promise<void> {
-      if(this.hasIssuer(issuer)) {
+    private addIssuer(issuer:string, amount:number): void {
+      let issuerData:IssuerData = this.issuers.get(issuer);
 
-        if(this.getIssuerData(issuer).amount == 0 && amount > 0) {
+      if(issuerData) {
+
+        if(issuerData.amount == 0 && amount > 0) {
           //initialize user name to have faster access later on
-          await this.resolveIssuerInfos(issuer);
+          this.resolveIssuerInfos(issuer);
         }
 
-        this.addExistingIssuer(issuer, amount);
+        issuerData.amount = issuerData.amount + amount;
+        issuerData.trustlines++;
+
+        if(amount > 0)
+          issuerData.holders++;
       } else {
         // add issuer now but remove him later if the issued value is 0!
         this.addNewIssuer(issuer, amount, 1, 0, (amount > 0 ? 1 : 0), false);
 
         if(amount > 0) {
           //initialize user name to have faster access later on
-          await this.resolveIssuerInfos(issuer);
+          this.resolveIssuerInfos(issuer);
         }
       }
     }
 
-    private async resolveIssuerInfos(issuer): Promise<void> {
-      await this.accountInfo.resolveKycStatus(issuer.substring(0, issuer.indexOf("_")));
+    //the kyc status is resolved in the background. The scan does not wait for it
+    private resolveIssuerInfos(issuer:string): void {
+      this.accountInfo.resolveKycStatus(issuer.substring(0, issuer.indexOf("_")));
       //await this.accountInfo.initAccountName(issuer.substring(0, issuer.indexOf("_")));
-    }
-    
-    private hasIssuer(issuer: string) : boolean {
-        return this.issuers.has(issuer);
     }
     
     private addNewIssuer(issuer:string, amount: number, trustlines: number, offers: number, holders:number, escrowEnabled: boolean): void {
           this.issuers.set(issuer, {amount: amount, trustlines: trustlines, offers: offers, holders: holders, escrowEnabled: escrowEnabled});
     }
-    
-    private getIssuerData(issuer:string): IssuerData {
-        return this.issuers.get(issuer);
-    }
-    
-    private addExistingIssuer(issuer: string, amount:number) {
-      let issuerData:IssuerData = this.getIssuerData(issuer);
-      let newAmount = issuerData.amount + amount
-      //console.log("setting issuer old");
-      this.addNewIssuer(issuer, newAmount, ++issuerData.trustlines, issuerData.offers, (amount > 0 ? ++issuerData.holders : issuerData.holders), issuerData.escrowEnabled);
-    }
 
     private increaseOfferCount(issuer: string) {
-      if(this.hasIssuer(issuer)) {
-        let issuerData:IssuerData = this.getIssuerData(issuer);
-        //console.log("setting issuer old");
-        this.addNewIssuer(issuer, issuerData.amount, issuerData.trustlines, ++issuerData.offers, issuerData.holders, issuerData.escrowEnabled);
+      let issuerData:IssuerData = this.issuers.get(issuer);
+
+      if(issuerData) {
+        issuerData.offers++;
       } else {
         this.addNewIssuer(issuer, 0, 0, 1, 0, false);
       }
@@ -214,35 +208,34 @@ export class IssuerAccounts {
       return this.accountInfo.saveKycDataToFS();
     }
 
+    public waitForKycLookups(maxWaitMs:number): Promise<void> {
+      return this.accountInfo.waitForKycLookups(maxWaitMs);
+    }
+
+    //an error is not caught here: the scan must not be published when one of its files can not be written
     public async saveIssuerDataToFS(): Promise<void> {
-      try {
-        let mapToSave:Map<string, IssuerData> = new Map(this.issuers);
-        if(mapToSave && mapToSave.size > 0) {
-            let issuerData:any = {
-              ledger_index: this.getCurrentLedgerIndex(),
-              ledger_hash: this.getCurrentLedgerHash(),
-              ledger_close: this.getCurrentLedgerCloseTime(),
-              ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
-              issuers: {}
-            };
+      if(this.issuers.size > 0) {
+          let issuerData:any = {
+            ledger_index: this.getCurrentLedgerIndex(),
+            ledger_hash: this.getCurrentLedgerHash(),
+            ledger_close: this.getCurrentLedgerCloseTime(),
+            ledger_close_ms: this.getCurrentLedgerCloseTimeMs(),
+            issuers: {}
+          };
 
-            mapToSave.forEach((value, key, map) => {
-                if(value.amount > 0) {
-                  //key is "issuer_currency". The flag is set on the issuer account
-                  value.escrowEnabled = this.escrowEnabledAccounts.has(key.substring(0, key.indexOf("_")));
-                  issuerData["issuers"][key] = value;
-                }
-            });
+          this.issuers.forEach((value, key, map) => {
+              if(value.amount > 0) {
+                //key is "issuer_currency". The flag is set on the issuer account
+                value.escrowEnabled = this.escrowEnabledAccounts.has(key.substring(0, key.indexOf("_")));
+                issuerData["issuers"][key] = value;
+              }
+          });
 
-            fs.writeFileSync(DATA_PATH+"issuerData_new.js", JSON.stringify(issuerData));
-            fs.renameSync(DATA_PATH+"issuerData_new.js", DATA_PATH+"issuerData.js");
+          stageFile("issuerData", JSON.stringify(issuerData));
 
-            console.log("saved " + mapToSave.size + " issuer data to file system");
-        } else {
-          console.log("issuer data is empty!");
-        }
-      } catch(err) {
-        console.log(err);
+          console.log("saved " + this.issuers.size + " issuer data to file system");
+      } else {
+        console.log("issuer data is empty!");
       }
     }
 }

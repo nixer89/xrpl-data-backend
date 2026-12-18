@@ -1,11 +1,11 @@
-import * as fs from 'fs';
-import { DATA_PATH } from './util/config';
-import { AdaptedLedgerObject, SupplyInfoType } from './util/types';
-import { AccountRoot, FeeSettings, Offer, SignerList } from 'xrpl/dist/npm/models/ledger';
+import { ENFORCE_TOTAL_COINS_CHECK } from './util/config';
+import { AccountSummary, AdaptedLedgerObject, SupplyInfoType } from './util/types';
+import { FeeSettings, SignerList } from 'xrpl/dist/npm/models/ledger';
 import * as rippleAddressCodec from 'ripple-address-codec';
 import { createHash } from 'crypto';
 import { LedgerData } from './ledgerData';
 import { LargeMap } from './util/largeMap';
+import { stageFile } from './util/fileStore';
 
 require("log-timestamp");
 
@@ -37,22 +37,19 @@ export class SupplyInfo {
 
     FLAG_SELL_NFT:number = 0x00000001;
 
-    //there are more accounts than a plain object (or a single Map) can hold
-    accounts: LargeMap<string, AccountRoot> = new LargeMap();
+    //there are more accounts than a plain object (or a single Map) can hold.
+    //Only the fields which are needed later are kept. The complete AccountRoot objects need more than twice the memory.
+    accounts: LargeMap<string, AccountSummary> = new LargeMap();
 
-    offers: {
-      [key: string]: Offer[]
-    } = {};
-
-    nft_offers: {
-      [key: string]: any[]
-    } = {};
+    //account -> number of its offers and nft offers. Each of them is an owner reserve which the account gets back
+    offersPerAccount: Map<string, number> = new Map();
 
     signer_lists: {
       [key: string]: SignerList
     } = {};
 
-    xrpLockedInObjects:number = 0;
+    //all XRP sums are counted in drops as BigInt. A normal number is only exact up to 2^53 drops (~9 billion XRP)
+    xrpLockedInObjects:bigint = BigInt(0);
 
     feeSetting:FeeSettings = null;
 
@@ -76,25 +73,23 @@ export class SupplyInfo {
             let entry = ledgerObject.parsed;
 
             if(entry.LedgerEntryType === 'AccountRoot') {
-              this.accounts.set(entry.Account, entry);
+              this.accounts.set(entry.Account, {
+                Account: entry.Account,
+                Balance: entry.Balance,
+                OwnerCount: entry.OwnerCount,
+                Flags: entry.Flags,
+                RegularKey: entry.RegularKey
+              });
             }
 
             if(entry.LedgerEntryType === 'Offer') {
-              if(!this.offers[entry.Account]) {
-                this.offers[entry.Account] = [entry];
-              } else {
-                this.offers[entry.Account].push(entry);
-              }
+              this.offersPerAccount.set(entry.Account, (this.offersPerAccount.get(entry.Account) || 0) + 1);
             }
 
             if((entry as any).LedgerEntryType === 'NFTokenOffer') {
               //a NFTokenOffer has no "Account". The account which pays the reserve is the "Owner"
-              let nftOffer:any = entry;
-              if(!this.nft_offers[nftOffer.Owner]) {
-                this.nft_offers[nftOffer.Owner] = [entry];
-              } else {
-                this.nft_offers[nftOffer.Owner].push(entry);
-              }
+              let nftOfferOwner:string = (entry as any).Owner;
+              this.offersPerAccount.set(nftOfferOwner, (this.offersPerAccount.get(nftOfferOwner) || 0) + 1);
             }
 
             if(entry.LedgerEntryType === 'SignerList') {
@@ -103,15 +98,15 @@ export class SupplyInfo {
 
             if(entry.LedgerEntryType === 'Escrow') {
               //only add XRP escrows. Token escrows (IOU / MPT) have an object as Amount
-              if(typeof (entry as any).Amount === 'string' && !isNaN(Number(entry.Amount))) {
-                this.xrpLockedInObjects = this.xrpLockedInObjects + Number(entry.Amount);
+              if(this.isDropsValue((entry as any).Amount)) {
+                this.xrpLockedInObjects = this.xrpLockedInObjects + BigInt(entry.Amount);
               }
             }
 
             if(entry.LedgerEntryType === 'PayChannel') {
               //only count XRP paychannels
-              if(typeof (entry as any).Amount === 'string' && !isNaN(Number(entry.Amount)) && !isNaN(Number(entry.Balance))) {
-                this.xrpLockedInObjects = this.xrpLockedInObjects + (Number(entry.Amount) - Number(entry.Balance));
+              if(this.isDropsValue((entry as any).Amount) && this.isDropsValue((entry as any).Balance)) {
+                this.xrpLockedInObjects = this.xrpLockedInObjects + (BigInt(entry.Amount) - BigInt(entry.Balance));
               }
             }
 
@@ -121,88 +116,130 @@ export class SupplyInfo {
         }
     }
 
-    public async calculateSupplyAndSave(): Promise<void> {
+    //XRP amounts are whole numbers of drops, given as text
+    private isDropsValue(value:any): boolean {
+      return typeof value === 'string' && /^-?[0-9]+$/.test(value);
+    }
 
-      try {
+    //exact text of the XRP value, for example 1234567 drops -> "1.234567"
+    private dropsToXrpText(drops:bigint): string {
+      let negative = drops < BigInt(0);
+      let absoluteDrops = negative ? -drops : drops;
+      let xrp = (absoluteDrops / BigInt(1000000)).toString() + "." + (absoluteDrops % BigInt(1000000)).toString().padStart(6, "0");
 
-        let accountReserve = 10000000;
-        let ownerReserve = 2000000;
+      return negative ? "-" + xrp : xrp;
+    }
 
-        if(this.feeSetting) {
+    //the closest number to the exact XRP value
+    private dropsToXrp(drops:bigint): number {
+      return Number(this.dropsToXrpText(drops));
+    }
 
-          if('ReserveBase' in this.feeSetting) {
-            accountReserve = this.feeSetting.ReserveBase;
-            ownerReserve = this.feeSetting.ReserveIncrement;
-          } else {
-            accountReserve = Number(this.feeSetting.ReserveBaseDrops);
-            ownerReserve = Number(this.feeSetting.ReserveIncrementDrops);
-          }
+    /**
+     * Calculates the supply info out of the collected data and checks it.
+     * Throws an error if the numbers are not consistent. Then nothing of this scan must be published.
+     *
+     * totalCoinsOfLedger: "total_coins" of the scanned ledger = all existing XRP in drops
+     */
+    public calculateSupply(totalCoinsOfLedger?:string): void {
+
+      let accountReserve = 10000000;
+      let ownerReserve = 2000000;
+
+      if(this.feeSetting) {
+
+        if('ReserveBase' in this.feeSetting) {
+          accountReserve = this.feeSetting.ReserveBase;
+          ownerReserve = this.feeSetting.ReserveIncrement;
+        } else {
+          accountReserve = Number(this.feeSetting.ReserveBaseDrops);
+          ownerReserve = Number(this.feeSetting.ReserveIncrementDrops);
+        }
+      }
+
+      const ZERO = BigInt(0);
+
+      let totalXrpInAccounts = ZERO;
+      let circulatingXRP = ZERO;
+      let numberOfAccounts = 0;
+      let totalReservedXrp = ZERO;
+      let totalTransientReserves = ZERO;
+
+      for(let accRoot of this.accounts.values()) {
+        let accountBalance = BigInt(accRoot.Balance);
+        let spendableAccountBalance = this.isAccountBlackHoled(accRoot) ? ZERO : accountBalance;
+        let reservedXrp = BigInt(accountReserve + ((accRoot.OwnerCount || 0) * ownerReserve));
+        let transientReserve = BigInt((this.offersPerAccount.get(accRoot.Account) || 0) * ownerReserve);
+
+        let xrpThatCanCirculate = spendableAccountBalance - reservedXrp + transientReserve;
+
+        totalXrpInAccounts = totalXrpInAccounts + accountBalance;
+        //add spendable xrp to total xrp count
+        if(xrpThatCanCirculate > ZERO) {
+          circulatingXRP = circulatingXRP + xrpThatCanCirculate;
         }
 
-        let totalXrpInAccounts = 0;
-        let circulatingXRP = 0;
-        let numberOfAccounts = 0;
-        let totalReservedXrp = 0;
-        let totalTransientReserves = 0;
-      
+        totalReservedXrp = totalReservedXrp + reservedXrp;
+        totalTransientReserves = totalTransientReserves + transientReserve;
 
-        for(let accRoot of this.accounts.values()) {
-          let spendableAccountBalance = this.isAccountBlackHoled(accRoot) ? 0 : Number(accRoot.Balance);
-          let reservedXrp = accountReserve + (accRoot.OwnerCount * ownerReserve);
-          let transientReserve = ((this.offers[accRoot.Account] || []).length + (this.nft_offers[accRoot.Account] || []).length) * ownerReserve;
+        numberOfAccounts++;
+      }
 
-          let xrpThatCanCirculate = Math.max(spendableAccountBalance - reservedXrp + transientReserve, 0)
+      let ledger_data:any = this.ledgerData.getLedgerData();
 
-          totalXrpInAccounts = totalXrpInAccounts + Number(accRoot.Balance);
-          //add spendable xrp to total xrp count
-          if(xrpThatCanCirculate > 0) {
-            circulatingXRP = circulatingXRP + xrpThatCanCirculate;
-          }
+      if(ledger_data?.accountroot?.count != numberOfAccounts) {
+        //something is wrong. Both numbers come from the same scan and have to match
+        console.log("MISMATCH OF NUMBER OF ACCOUNTS:")
+        console.log("ledger_data?.accountroot?.count: " + ledger_data?.accountroot?.count);
+        console.log("numberOfAccounts: " + numberOfAccounts);
 
-          totalReservedXrp = totalReservedXrp + reservedXrp;
-          totalTransientReserves = totalTransientReserves + transientReserve;
+        throw new Error("supply info and ledger data do not have the same number of accounts");
+      }
 
-          numberOfAccounts++;
+      let xrpInAccountsOfLedgerData:bigint = this.ledgerData.getExactTotal("accountroot", "BalanceValueTotal");
+
+      if(xrpInAccountsOfLedgerData !== totalXrpInAccounts) {
+        //something is wrong. Both numbers come from the same scan and have to match
+        console.log("MISMATCH OF XRP IN XRPL ACCOUNTS:")
+        console.log("ledger data BalanceValueTotal: " + xrpInAccountsOfLedgerData);
+        console.log("totalXrpInAccounts: " + totalXrpInAccounts);
+
+        throw new Error("supply info and ledger data do not have the same XRP in accounts");
+      }
+
+      let xrpExisting = totalXrpInAccounts + this.xrpLockedInObjects;
+
+      //XRP only exists in accounts, escrows and payment channels. So the sum has to be the "total_coins" of the ledger
+      if(totalCoinsOfLedger != null && this.isDropsValue(totalCoinsOfLedger)) {
+        if(BigInt(totalCoinsOfLedger) === xrpExisting) {
+          console.log("XRP found in the scan matches total_coins of the ledger: " + this.dropsToXrpText(xrpExisting) + " XRP");
+        } else {
+          console.log("MISMATCH OF EXISTING XRP:")
+          console.log("total_coins of ledger " + this.getCurrentLedgerIndex() + " (drops): " + totalCoinsOfLedger);
+          console.log("found in the scan (drops): " + xrpExisting + " (accounts: " + totalXrpInAccounts + ", escrows and payment channels: " + this.xrpLockedInObjects + ")");
+          console.log("difference (drops): " + (xrpExisting - BigInt(totalCoinsOfLedger)));
+
+          if(ENFORCE_TOTAL_COINS_CHECK)
+            throw new Error("XRP found in the scan does not match total_coins of the ledger");
+          else
+            console.log("the scan is published anyway. Set ENFORCE_TOTAL_COINS_CHECK=true to not publish a scan with this difference.");
         }
+      } else {
+        console.log("total_coins of the ledger not known. Existing XRP not checked.");
+      }
 
-        let ledger_data:any = this.ledgerData.getLedgerData();
-
-        if(ledger_data?.accountroot?.count != numberOfAccounts) {
-          //something is wrong. null ledger data coz it does not match!
-          console.log("MISMATCH OF NUMBER OF ACCOUNTS:")
-          console.log("ledger_data?.accountroot?.count: " + ledger_data?.accountroot?.count);
-          console.log("numberOfAccounts: " + numberOfAccounts);
-
-          ledger_data = null;
-        }
-
-        if(ledger_data?.accountroot?.special_data?.BalanceValueTotal != totalXrpInAccounts ) {
-          //something is wrong. null ledger data coz it does not match!
-          console.log("MISMATCH OF XRP IN XRPL ACCOUNTS:")
-          console.log("ledger_data?.accountroot?.special_data?.BalanceValueTotal: " + ledger_data?.accountroot?.special_data?.BalanceValueTotal);
-          console.log("totalXrpInAccounts: " + totalXrpInAccounts);
-
-          ledger_data = null;
-        }
-
-
-        this.supplyInfo = {
-          ledger: this.getCurrentLedgerIndex(),
-          closeTimeHuman: this.getCurrentLedgerCloseTime(),
-          accounts: numberOfAccounts,
-          xrpExisting: (totalXrpInAccounts + this.xrpLockedInObjects)/1000000,
-          xrp: {
-            xrpTotalSupply: circulatingXRP/1000000,
-            xrpTotalBalance: totalXrpInAccounts/1000000,
-            xrpTotalReserved: totalReservedXrp/1000000,
-            xrpTotalTransientReserves: totalTransientReserves/1000000
-          },
-          ledger_data: JSON.stringify(ledger_data)
-        }
-
-        await this.saveSupplyInfoToFS();
-      } catch(err) {
-        console.log(err);
+      this.supplyInfo = {
+        ledger: this.getCurrentLedgerIndex(),
+        closeTimeHuman: this.getCurrentLedgerCloseTime(),
+        accounts: numberOfAccounts,
+        xrpExisting: this.dropsToXrp(xrpExisting),
+        xrp: {
+          xrpTotalSupply: this.dropsToXrp(circulatingXRP),
+          xrpTotalBalance: this.dropsToXrp(totalXrpInAccounts),
+          xrpTotalReserved: this.dropsToXrp(totalReservedXrp),
+          xrpTotalTransientReserves: this.dropsToXrp(totalTransientReserves)
+        },
+        ledger_data: JSON.stringify(ledger_data)
       }
     }
 
@@ -212,30 +249,24 @@ export class SupplyInfo {
 
     public clearSupplyInfo() {
       this.supplyInfo = null;
-      this.xrpLockedInObjects = 0;
+      this.xrpLockedInObjects = BigInt(0);
       this.feeSetting = null;
       this.accounts = new LargeMap();
-      this.offers = {};
-      this.nft_offers = {};
+      this.offersPerAccount = new Map();
       this.signer_lists = {};
       
     }
 
+    //an error is not caught here: the scan must not be published when one of its files can not be written
     public async saveSupplyInfoToFS(): Promise<void> {
-      try {
-        let supplyInfoToSave:string = JSON.stringify(this.supplyInfo);
-        if(supplyInfoToSave && supplyInfoToSave.length > 0) {
+      let supplyInfoToSave:string = JSON.stringify(this.supplyInfo);
+      if(supplyInfoToSave && supplyInfoToSave.length > 0) {
 
-            //write to a temp file first, then rename. So a reader never sees a half written file
-            fs.writeFileSync(DATA_PATH+"supplyInfo_new.js", supplyInfoToSave);
-            fs.renameSync(DATA_PATH+"supplyInfo_new.js", DATA_PATH+"supplyInfo.js");
+          stageFile("supplyInfo", supplyInfoToSave);
 
-            console.log("saved supply info to file system");
-        } else {
-          console.log("supply info is empty! Nothing saved");
-        }
-      } catch(err) {
-        console.log(err);
+          console.log("saved supply info to file system");
+      } else {
+        console.log("supply info is empty! Nothing saved");
       }
     }
 
@@ -339,17 +370,21 @@ export class SupplyInfo {
     return flags && (flags & this.FLAG_SELL_NFT) == this.FLAG_SELL_NFT;
   }
 
-  isAccountBlackHoled(accountRoot: AccountRoot): boolean {
-    let signerListHash = this.createSignerListHash(accountRoot.Account);
-
+  isAccountBlackHoled(accountRoot: AccountSummary): boolean {
     //known blackhole accounts
     if(this.blackholeAccounts.includes(accountRoot.Account)) {
       return true;
     }
+
+    //a working master key or a usable regular key: not black holed. The signer list does not matter then.
+    //(calculating the index of the signer list is expensive, so it is only done for the few accounts which need it)
+    if(!this.isMasterKeyDisabled(accountRoot.Flags) || (accountRoot.RegularKey && !this.blackholeAccounts.includes(accountRoot.RegularKey))) {
+      return false;
+    }
     
     //has signer list but signer list is unable to sign!
     let noSignerListOrSignerListBlackholed = false;
-    const signerList:SignerList = this.signer_lists[signerListHash];
+    const signerList:SignerList = this.signer_lists[this.createSignerListHash(accountRoot.Account)];
 
     if(!signerList || !signerList.SignerEntries) {
       noSignerListOrSignerListBlackholed = true;

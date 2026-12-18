@@ -1,6 +1,6 @@
 {
   "name": "xrpl-token-tracker-backend",
-  "version": "4.7.0",
+  "version": "4.8.0",
   "description": "tracks periodically the latest issued token on the xrp ledger (every 10 minutes)",
   "main": "src/server.ts",
   "scripts": {
@@ -26,18 +26,17 @@
   "homepage": "https://github.com/nixer89/xrpl-token-tracker-backend#readme",
   "dependencies": {
     "log-timestamp": "^0.3.0",
-    "node-fetch": "^2.7.0",
-    "node-schedule": "^2.1.1",
-    "ripple-address-codec": "^4.3.1",
-    "xrpl": "^3.0.0",
-    "xrpl-client": "^2.2.0"
+    "node-fetch": "^3.3.2",
+    "node-schedule": "^2.1.2",
+    "ripple-address-codec": "^6.0.0",
+    "xrpl": "^6.0.0",
+    "xrpl-client": "^2.4.0"
   },
   "devDependencies": {
-    "@types/node": "^20.10.0",
-    "@types/node-fetch": "^2.6.9",
-    "@types/node-schedule": "^2.1.4",
-    "concurrently": "^8.2.2",
-    "nodemon": "^3.0.1",
-    "typescript": "^5.3.2"
+    "@types/node": "^26.6.12",
+    "@types/node-schedule": "^2.1.8",
+    "concurrently": "^10.1.0",
+    "nodemon": "^3.1.14",
+    "typescript": "^7.1.2"
   }
 }

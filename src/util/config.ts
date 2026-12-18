@@ -1,4 +1,3 @@
-export const BITHOMP_TOKEN = process.env.BITHOMP_API_TOKEN;
 const RAW_DATA_PATH = process.env.DATA_PATH || '/home/api-data/';
 //file names are appended directly to DATA_PATH, so make sure it ends with a separator
 export const DATA_PATH = (RAW_DATA_PATH.endsWith('/') || RAW_DATA_PATH.endsWith('\\')) ? RAW_DATA_PATH : RAW_DATA_PATH + '/';
@@ -18,3 +17,21 @@ const positiveNumberOrDefault = (value:string, defaultValue:number): number => {
 }
 export const LEDGER_REQUEST_TIMEOUT_SECONDS = positiveNumberOrDefault(process.env.LEDGER_REQUEST_TIMEOUT_SECONDS, 300);
 export const HTTP_TIMEOUT_MS = positiveNumberOrDefault(process.env.HTTP_TIMEOUT_MS, 30000);
+
+//waiting time (seconds) before a failed ledger_data request is sent again. One value per retry: "5,15,60,180" are 4 retries
+const retryDelaysOrDefault = (value:string, defaultValue:number[]): number[] => {
+    if(!value)
+        return defaultValue;
+
+    let parsed = value.split(',').map(delay => Number(delay.trim()));
+
+    if(parsed.some(delay => !Number.isFinite(delay) || delay < 0))
+        throw new Error("LEDGER_RETRY_DELAYS_SECONDS must be a comma separated list of numbers, for example 5,15,60,180");
+
+    return parsed;
+}
+export const LEDGER_RETRY_DELAYS_SECONDS = retryDelaysOrDefault(process.env.LEDGER_RETRY_DELAYS_SECONDS, [5, 15, 60, 180]);
+
+//the XRP found in a scan is compared with "total_coins" of the scanned ledger. A difference is always written to the log.
+//"true": a scan with a difference is not published (the files of the last scan stay)
+export const ENFORCE_TOTAL_COINS_CHECK = process.env.ENFORCE_TOTAL_COINS_CHECK === 'true';
