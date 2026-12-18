@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import { DATA_PATH } from './util/config';
 import { AdaptedLedgerObject, AMMPool, FrozenTrustline, IOU } from './util/types';
 import { AccountRoot, AMM, RippleState } from 'xrpl/dist/npm/models/ledger';
+import { LargeMap } from './util/largeMap';
 
 require("log-timestamp");
 
@@ -24,7 +25,8 @@ export class LedgerData {
     private frozenTrustlines:FrozenTrustline[] = [];
 
     private uniqueAccountProperties:string[] = ["Account","Destination","Owner","Authorize","NFTokenMinter","RegularKey"];
-    private uniqueAccounts:Map<string,Map<string,number>> = new Map();
+    //one entry per account, so the inner maps can grow above the size limit of a single Map
+    private uniqueAccounts:Map<string,LargeMap<string,number>> = new Map();
     private scannedObjects:number = 0;
     private objectsScanned:any = {};
     private objectsScannedAbove16:any = {};
@@ -192,7 +194,7 @@ export class LedgerData {
           let account = ledgerObject[property];
 
           if(!this.uniqueAccounts.has(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase())) {
-            this.uniqueAccounts.set(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase(), new Map());
+            this.uniqueAccounts.set(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase(), new LargeMap());
           }
 
           if(!this.uniqueAccounts.get(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_"+property.toLowerCase()).has(account)) {
@@ -205,7 +207,7 @@ export class LedgerData {
           let account = ledgerObject[property].issuer;
 
           if(!this.uniqueAccounts.has(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts")) {
-            this.uniqueAccounts.set(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts", new Map());
+            this.uniqueAccounts.set(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts", new LargeMap());
           }
 
           if(!this.uniqueAccounts.get(ledgerObject.LedgerEntryType.toLowerCase()+"_unique_accounts").has(account)) {
@@ -872,7 +874,7 @@ export class LedgerData {
 
     if(!accRoot) {
       const { SupplyInfo } = require('./supplyInfo');
-      accRoot = SupplyInfo.Instance.accounts[ammAccount];
+      accRoot = SupplyInfo.Instance.accounts.get(ammAccount);
     }
 
     return accRoot;

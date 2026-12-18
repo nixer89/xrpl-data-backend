@@ -5,6 +5,7 @@ import { AccountRoot, FeeSettings, Offer, SignerList } from 'xrpl/dist/npm/model
 import * as rippleAddressCodec from 'ripple-address-codec';
 import { createHash } from 'crypto';
 import { LedgerData } from './ledgerData';
+import { LargeMap } from './util/largeMap';
 
 require("log-timestamp");
 
@@ -36,9 +37,8 @@ export class SupplyInfo {
 
     FLAG_SELL_NFT:number = 0x00000001;
 
-    accounts: {
-      [key: string]: AccountRoot
-    } = {};
+    //there are more accounts than a plain object (or a single Map) can hold
+    accounts: LargeMap<string, AccountRoot> = new LargeMap();
 
     offers: {
       [key: string]: Offer[]
@@ -76,7 +76,7 @@ export class SupplyInfo {
             let entry = ledgerObject.parsed;
 
             if(entry.LedgerEntryType === 'AccountRoot') {
-              this.accounts[entry.Account] = entry;
+              this.accounts.set(entry.Account, entry);
             }
 
             if(entry.LedgerEntryType === 'Offer') {
@@ -88,11 +88,12 @@ export class SupplyInfo {
             }
 
             if((entry as any).LedgerEntryType === 'NFTokenOffer') {
+              //a NFTokenOffer has no "Account". The account which pays the reserve is the "Owner"
               let nftOffer:any = entry;
-              if(!this.nft_offers[nftOffer.Account]) {
-                this.nft_offers[nftOffer.Account] = [entry];
+              if(!this.nft_offers[nftOffer.Owner]) {
+                this.nft_offers[nftOffer.Owner] = [entry];
               } else {
-                this.nft_offers[nftOffer.Account].push(entry);
+                this.nft_offers[nftOffer.Owner].push(entry);
               }
             }
 
@@ -145,27 +146,23 @@ export class SupplyInfo {
         let totalTransientReserves = 0;
       
 
-        for(let account in this.accounts) {
-          if(this.accounts.hasOwnProperty(account)) {
-            let accRoot = this.accounts[account];
+        for(let accRoot of this.accounts.values()) {
+          let spendableAccountBalance = this.isAccountBlackHoled(accRoot) ? 0 : Number(accRoot.Balance);
+          let reservedXrp = accountReserve + (accRoot.OwnerCount * ownerReserve);
+          let transientReserve = ((this.offers[accRoot.Account] || []).length + (this.nft_offers[accRoot.Account] || []).length) * ownerReserve;
 
-            let spendableAccountBalance = this.isAccountBlackHoled(accRoot) ? 0 : Number(accRoot.Balance);
-            let reservedXrp = accountReserve + (accRoot.OwnerCount * ownerReserve);
-            let transientReserve = ((this.offers[accRoot.Account] || []).length + (this.nft_offers[accRoot.Account] || []).length) * ownerReserve;
+          let xrpThatCanCirculate = Math.max(spendableAccountBalance - reservedXrp + transientReserve, 0)
 
-            let xrpThatCanCirculate = Math.max(spendableAccountBalance - reservedXrp + transientReserve, 0)
-
-            totalXrpInAccounts = totalXrpInAccounts + Number(accRoot.Balance);
-            //add spendable xrp to total xrp count
-            if(xrpThatCanCirculate > 0) {
-              circulatingXRP = circulatingXRP + xrpThatCanCirculate;
-            }
-
-            totalReservedXrp = totalReservedXrp + reservedXrp;
-            totalTransientReserves = totalTransientReserves + transientReserve;
-
-            numberOfAccounts++;
+          totalXrpInAccounts = totalXrpInAccounts + Number(accRoot.Balance);
+          //add spendable xrp to total xrp count
+          if(xrpThatCanCirculate > 0) {
+            circulatingXRP = circulatingXRP + xrpThatCanCirculate;
           }
+
+          totalReservedXrp = totalReservedXrp + reservedXrp;
+          totalTransientReserves = totalTransientReserves + transientReserve;
+
+          numberOfAccounts++;
         }
 
         let ledger_data:any = this.ledgerData.getLedgerData();
@@ -217,7 +214,7 @@ export class SupplyInfo {
       this.supplyInfo = null;
       this.xrpLockedInObjects = 0;
       this.feeSetting = null;
-      this.accounts = {};
+      this.accounts = new LargeMap();
       this.offers = {};
       this.nft_offers = {};
       this.signer_lists = {};
